@@ -153,16 +153,64 @@ teardown() {
 # wildcard server address openvpn-bld's address-level agreement check needs.
 
 @test "_sshd_addr_key: the scope removed, the mapped form unmapped, hex lower-cased; a plain address unchanged" {
-    [ "$(_sshd_addr_key 'fe80::1%eth0')" = 'fe80::1' ]
+    [ "$(_sshd_addr_key 'fe80::1%eth0')" = 'fe80:0:0:0:0:0:0:1' ]
     [ "$(_sshd_addr_key '::ffff:10.8.0.1')" = '10.8.0.1' ]
     [ "$(_sshd_addr_key '::FFFF:10.8.0.1')" = '10.8.0.1' ]
-    [ "$(_sshd_addr_key '2001:DB8::ABCD')" = '2001:db8::abcd' ]
-    [ "$(_sshd_addr_key '2001:DB8::ABCD%ETH0')" = '2001:db8::abcd' ]
+    [ "$(_sshd_addr_key '2001:DB8::ABCD')" = '2001:db8:0:0:0:0:0:abcd' ]
+    [ "$(_sshd_addr_key '2001:DB8::ABCD%ETH0')" = '2001:db8:0:0:0:0:0:abcd' ]
     [ "$(_sshd_addr_key '10.8.0.1')" = '10.8.0.1' ]
     [ "$(_sshd_addr_key '*')" = '*' ]
     [ "$(_sshd_addr_key '*%eth0')" = '*' ]
-    # Two spellings of one IPv6 address are not made equal.
-    [ "$(_sshd_addr_key '2001:db8:0:0::1')" = '2001:db8:0:0::1' ]
+    [ "$(_sshd_addr_key 'Host.Example')" = 'host.example' ]
+    [ -z "$(_sshd_addr_key '')" ]
+}
+
+# FA-wireguard-bld-028 (2) / FA-openvpn-bld-046 (2): two spellings of one IPv6
+# address used to compare unequal, so a session on 2001:db8::5 was "not
+# covered" by a ListenAddress written 2001:0db8::5.
+@test "_sshd_addr_key: every spelling of one IPv6 address is one key" {
+    local want='2001:db8:0:0:0:0:0:1' a
+    for a in '2001:db8::1' '2001:0db8::1' '2001:db8:0:0::1' '2001:DB8:0000:0000:0000:0000:0000:0001' \
+             '2001:db8::0:1' '2001:db8:0:0:0:0:0:1' '2001:db8::1%eth0'; do
+        [ "$(_sshd_addr_key "$a")" = "$want" ] || { echo "spelling: $a -> $(_sshd_addr_key "$a")"; false; }
+    done
+    # The any-address and loopback, however written.
+    for a in '::' '0::0' '0:0:0:0:0:0:0:0' '0000::'; do
+        [ "$(_sshd_addr_key "$a")" = '0:0:0:0:0:0:0:0' ]
+    done
+    [ "$(_sshd_addr_key '::1')" = '0:0:0:0:0:0:0:1' ]
+    [ "$(_sshd_addr_key '1:2:3:4:5:6:7::')" = '1:2:3:4:5:6:7:0' ]
+    [ "$(_sshd_addr_key '::2:3:4:5:6:7:8')" = '0:2:3:4:5:6:7:8' ]
+    # A dotted-quad tail is two groups; the mapped form in hex is still IPv4.
+    [ "$(_sshd_addr_key '64:ff9b::192.0.2.1')" = '64:ff9b:0:0:0:0:c000:201' ]
+    [ "$(_sshd_addr_key '::ffff:0a08:1')" = '10.8.0.1' ]
+    [ "$(_sshd_addr_key '0:0:0:0:0:FFFF:10.8.0.1')" = '10.8.0.1' ]
+    [ "$(_sshd_addr_key '::ffff:a08:0001')" = '10.8.0.1' ]
+}
+
+# What does not read as an IPv6 address is never "repaired" into one: it comes
+# back as given, and equals only itself. Mutation: any of the refusals below
+# dropped → a malformed string takes the key of a real address.
+@test "_sshd_addr_key: a malformed IPv6 string comes back as given, never as some address's key" {
+    local a
+    for a in '1:2:3:4:5:6:7:8:9' '1:2:3:4:5:6:7' '1::2::3' ':1:2:3:4:5:6:7' '1:2:3:4:5:6:7:' \
+             '1::2:' ':1::2' 'g::1' '12345::1' '::ffff:999.1.1.1' '1:2:3:4:5:6:7::8' ':' ':::' \
+             '1.2.3.4:5' '1:2:3:4:5:6:7:1.2.3.4' '::-1' '::0x1' '::1 ' '::1.999.1.1' '::ffff:1.2.3.256' '1::2::' \
+             '::ffff:010.8.0.1' '::ffff:10.08.0.1' '::01.2.3.4' $'::1\nzzz' $'1::\nx' $'2001:db8::1\n2001:db8::2' \
+             'a[0]::1' '::1/128' '2001:db8::$(id)'; do
+        [ "$(_sshd_addr_key "$a")" = "$a" ] || { echo "accepted: '$a' -> $(_sshd_addr_key "$a")"; false; }
+    done
+}
+
+@test "sshd_session_covered: a session is covered by a listener whose address is the same one in another spelling" {
+    sshd_session_covered '2001:db8::5' 22 '2001:0db8::5 22'
+    sshd_session_covered '2001:0DB8:0:0:0:0:0:5' 22 '2001:db8::5 22'
+    sshd_session_covered '2001:db8::5' 22 '0:0::0 22'
+    sshd_session_covered '::ffff:0a08:1' 22 '10.8.0.1 22'
+    run ! sshd_session_covered '2001:db8::5' 22 '2001:db8::6 22'
+    run ! sshd_session_covered '2001:db8::5' 22 '2001:db8:0:5::0 22'
+    # An IPv4 session is still not covered by the IPv6 any-address.
+    run ! sshd_session_covered 10.8.0.1 22 '0:0:0:0:0:0:0:0 22'
 }
 
 # Mutation: the key-equality line removed → not covered.
@@ -207,6 +255,35 @@ teardown() {
 
 # Mutation: _sshd_addr_key made the identity (no scope strip, no
 # lower-casing, no unmapping) → neither session is covered.
+# sshd_session_covered answers from _sshd_addr_key; the rule is written by
+# sshd_endpoint_match. The two must read one address one way: the key unmaps
+# ::ffff:a08:1 to 10.8.0.1, and a matcher that wrote `ip6 daddr ::ffff:a08:1`
+# for it would leave a "covered" IPv4 session with a rule no IPv4 packet
+# matches. Mutation: the _sshd_addr_key call out of sshd_endpoint_match →
+# the hex spellings print ip6 daddr.
+@test "sshd_endpoint_match and _sshd_addr_key agree on a mapped address in every notation" {
+    local a
+    for a in '::ffff:10.8.0.1' '::FFFF:10.8.0.1' '::ffff:a08:1' '::FFFF:0A08:0001' '0:0:0:0:0:ffff:a08:1' '0::ffff:10.8.0.1'; do
+        [ "$(_sshd_addr_key "$a")" = "10.8.0.1" ] || { echo "key '$a' -> $(_sshd_addr_key "$a")"; false; }
+        [ "$(sshd_endpoint_match inet "$a")" = "ip daddr 10.8.0.1 " ] || { echo "match '$a' -> $(sshd_endpoint_match inet "$a")"; false; }
+        [ "$(sshd_endpoint_match ip "$a")" = "ip daddr 10.8.0.1 " ]
+        run sshd_endpoint_match ip6 "$a"
+        [ "$status" -eq 2 ]
+    done
+    [ "$(sshd_endpoint_match inet '::ffff:a08:1%eth0')" = 'iifname "eth0" ip daddr 10.8.0.1 ' ]
+    # The mapped any-address is the IPv4 wildcard to both.
+    [ "$(_sshd_addr_key '::ffff:0:0')" = "0.0.0.0" ]
+    [ "$(sshd_endpoint_match inet '::ffff:0:0')" = "meta nfproto ipv4 " ]
+    # Not mapped: one group off, and an octal-looking octet (refused, never
+    # read as some other address).
+    [ "$(sshd_endpoint_match inet '::fffe:a08:1')" = "ip6 daddr ::fffe:a08:1 " ]
+    run sshd_endpoint_match inet '::ffff:010.8.0.1'
+    [ "$status" -eq 1 ]
+    [ -z "$output" ]
+    run sshd_session_covered 10.8.0.1 22 "::ffff:010.8.0.1 2222"
+    [ "$status" -eq 1 ]
+}
+
 @test "sshd_session_covered: an upper-case, scoped or ::ffff:-mapped session address matches the listener's" {
     sshd_session_covered '2001:DB8::1%eth0' 22 '2001:db8::1 22'
     sshd_session_covered '::ffff:10.8.0.1' 22 '10.8.0.1 22'
@@ -406,6 +483,129 @@ teardown() {
     [ "$out" = 0 ]
 }
 
+# ── sshd_session_forwarded ────────────────────────────────────────────────────
+# FA-openvpn-bld-046 (1) / FA-wireguard-bld-028 (4): the builders knew a local
+# forwarder only by a loopback server address. `ip -o addr show` is real
+# output (iproute2 6.19.0), with a point-to-point line that has no prefix.
+
+_fwd_ip_fixture() {
+    cat > "${TMP}/ip-addr" <<'EOF'
+1: lo    inet 127.0.0.1/8 scope host lo\       valid_lft forever preferred_lft forever
+1: lo    inet6 ::1/128 scope host noprefixroute \       valid_lft forever preferred_lft forever
+2: ens18    inet 192.0.2.10/24 metric 100 brd 192.0.2.255 scope global dynamic ens18\       valid_lft 3081sec preferred_lft 3081sec
+2: ens18    inet6 2001:db8::10/64 scope global dynamic mngtmpaddr noprefixroute \       valid_lft 86396sec preferred_lft 14396sec
+2: ens18    inet6 fe80::be24:11ff:fe3d:9a01/64 scope link proto kernel_ll \       valid_lft forever preferred_lft forever
+2: ens18    inet 192.0.2.77/24 brd 192.0.2.255 scope global secondary ens18:1\       valid_lft forever preferred_lft forever
+5: wg0    inet 10.8.0.1 peer 10.8.0.2/32 scope global wg0\       valid_lft forever preferred_lft forever
+EOF
+    # shellcheck disable=SC2317
+    ip() { [[ "$*" == "-o addr show" ]] || return 2; [[ -f "${TMP}/ip-addr" ]] || return 1; cat "${TMP}/ip-addr"; }
+    export -f ip
+}
+
+@test "sshd_session_forwarded: a loopback address on either side is a local forwarder" {
+    _fwd_ip_fixture
+    sshd_session_forwarded 127.0.0.1 127.0.0.1
+    sshd_session_forwarded 127.0.0.1 127.0.0.53
+    sshd_session_forwarded ::1 ::1
+    sshd_session_forwarded '0:0:0:0:0:0:0:1' '::1'
+    sshd_session_forwarded '::ffff:127.0.0.1' '::ffff:127.0.0.1'
+    # Loopback is decided without reading the host's addresses at all.
+    rm -f "${TMP}/ip-addr"
+    sshd_session_forwarded 198.51.100.7 127.0.0.1
+    sshd_session_forwarded 127.3.2.1 192.0.2.10
+}
+
+# The case the loopback test missed: sslh --ssh 192.0.2.10:22 connects from
+# the host's own LAN address. Mutation: the own-address loop removed → 1.
+@test "sshd_session_forwarded: a client address that is one of the host's own is a local forwarder" {
+    _fwd_ip_fixture
+    sshd_session_forwarded 192.0.2.10 192.0.2.10
+    sshd_session_forwarded '::ffff:192.0.2.10' '::ffff:192.0.2.10'
+    sshd_session_forwarded 2001:db8::10 2001:db8::10
+    sshd_session_forwarded 2001:0DB8:0:0::10 2001:db8::10
+    sshd_session_forwarded 'fe80::be24:11ff:fe3d:9a01%ens18' 'fe80::be24:11ff:fe3d:9a01%ens18'
+    # The local end of a point-to-point address (no /prefix on its line),
+    # and a secondary address under a label.
+    sshd_session_forwarded 10.8.0.1 192.0.2.10
+    sshd_session_forwarded 192.0.2.77 192.0.2.10
+}
+
+@test "sshd_session_forwarded: a session from another host is not forwarded (1), a peer address included" {
+    _fwd_ip_fixture
+    run sshd_session_forwarded 198.51.100.7 192.0.2.10
+    [ "$status" -eq 1 ]
+    [ -z "$output" ]
+    run sshd_session_forwarded 2001:db8::99 2001:db8::10
+    [ "$status" -eq 1 ]
+    # The far end of the tunnel is another machine; 192.0.2.1 is not 192.0.2.10.
+    run sshd_session_forwarded 10.8.0.2 10.8.0.1
+    [ "$status" -eq 1 ]
+    run sshd_session_forwarded 192.0.2.1 192.0.2.10
+    [ "$status" -eq 1 ]
+    run sshd_session_forwarded 192.0.2.100 192.0.2.10
+    [ "$status" -eq 1 ]
+}
+
+# The security review of v1.18.0: under a caller's IFS=$'\n\t' (strict-mode
+# scripts set it) each `ip` line landed whole in the first field, nothing
+# read as an address and a forwarder on a LAN address was answered 1.
+# Mutation: the `local IFS` line out of sshd_session_forwarded → 1 here.
+@test "sshd_session_forwarded and sshd_session_covered do not depend on the caller's IFS" {
+    _fwd_ip_fixture
+    local IFS=$'\n\t'
+    sshd_session_forwarded 192.0.2.10 192.0.2.10
+    sshd_session_forwarded 2001:db8::10 2001:db8::10
+    run sshd_session_forwarded 198.51.100.7 192.0.2.10
+    [ "$status" -eq 1 ]
+    sshd_session_covered 192.0.2.10 22 "192.0.2.10 22"
+    run sshd_session_covered 192.0.2.10 22 "192.0.2.11 22"
+    [ "$status" -eq 1 ]
+    IFS=,
+    sshd_session_forwarded 192.0.2.10 192.0.2.10
+    sshd_session_covered 192.0.2.10 22 "192.0.2.10 22"
+}
+
+@test "sshd_session_forwarded: 2 when it cannot be decided — no client address, or the host's addresses unreadable" {
+    _fwd_ip_fixture
+    run sshd_session_forwarded '' 192.0.2.10
+    [ "$status" -eq 2 ]
+    run sshd_session_forwarded
+    [ "$status" -eq 2 ]
+    rm -f "${TMP}/ip-addr"
+    run sshd_session_forwarded 198.51.100.7 192.0.2.10
+    [ "$status" -eq 2 ]
+    [ -z "$output" ]
+    : > "${TMP}/ip-addr"
+    run sshd_session_forwarded 198.51.100.7 192.0.2.10
+    [ "$status" -eq 2 ]
+}
+
+# A client that is not an address cannot be one of the host's own, and "not
+# forwarded" is the answer that lets a drop rule through. Mutation: the
+# _sshd_key_is_addr line removed → each of these is 1.
+@test "sshd_session_forwarded: 2 for a client that is not an address — a name, a wildcard, an octal-looking octet" {
+    _fwd_ip_fixture
+    local c
+    for c in '*' 'gateway.example' '192.0.2.010' '192.0.2' '192.0.2.256' '2001:db8::10::1' 'fe80::zz' \
+             $'198.51.100.7\n192.0.2.10' '192.0.2.10/24' '0x7f.0.0.1'; do
+        run sshd_session_forwarded "$c" 192.0.2.10
+        [ "$status" -eq 2 ] || { echo "client '$c' -> $status"; false; }
+    done
+}
+
+@test "sshd_session_forwarded: reads the real ip on this host and knows its own addresses" {
+    unset -f ip
+    command -v ip >/dev/null || PATH="${PATH}:/usr/sbin:/sbin" command -v ip >/dev/null || skip "no ip here"
+    local own
+    own="$(PATH="${PATH}:/usr/sbin:/sbin" ip -o -4 addr show scope global | awk '{ sub(/\/.*/, "", $4); print $4; exit }')"
+    [ -n "$own" ] || skip "no global IPv4 address here"
+    sshd_session_forwarded "$own" "$own"
+    # TEST-NET-3 is nobody's address.
+    run sshd_session_forwarded 203.0.113.250 "$own"
+    [ "$status" -eq 1 ]
+}
+
 # ── sshd_ports_listening ──────────────────────────────────────────────────────
 
 @test "sshd_ports_listening: a listener counts when the sshd master holds it, or pid 1 on an ssh.socket port" {
@@ -449,12 +649,43 @@ EOF
     [ "$(sshd_ports_listening 22 | paste -sd ' ')" = "22" ]
 }
 
-@test "sshd_ports_listening: no master (service inactive) counts only pid 1 on socket ports; a failing ss prints nothing" {
+@test "sshd_ports_listening: no master (service inactive) counts only pid 1 on socket ports" {
     echo 0 > "${TMP}/mainpid"
     [ "$(sshd_ports_listening 22)" = 22 ]
-    [ -z "$(sshd_ports_listening)" ]
+    run sshd_ports_listening
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+}
+
+# FA-bash-includes-019: "ss could not be run" and "nothing is listening" used
+# to be the same answer (status 0, no output). A caller that builds a drop
+# rule from the set has to be able to tell them apart.
+@test "sshd_ports_listening / sshd_endpoints_listening: a failing ss is non-zero with no output; nothing listening is zero" {
     rm -f "${TMP}/ss"
+    run sshd_ports_listening 22
+    [ "$status" -ne 0 ]
+    [ -z "$output" ]
+    run sshd_endpoints_listening 22
+    [ "$status" -ne 0 ]
+    [ -z "$output" ]
+
+    # ss runs and reports no SSH listener: an empty set, and success.
+    printf 'LISTEN 0 4096 127.0.0.54:53 0.0.0.0:* users:(("systemd-resolve",pid=602,fd=19))\n' > "${TMP}/ss"
     run sshd_ports_listening 22
     [ "$status" -eq 0 ]
     [ -z "$output" ]
+    run sshd_endpoints_listening 22
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+
+    # ss runs and prints nothing at all (no TCP listener on the host).
+    : > "${TMP}/ss"
+    run sshd_endpoints_listening 22
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+
+    # The failure survives a caller without pipefail and with errexit off.
+    rm -f "${TMP}/ss"
+    run bash -c 'set +e +o pipefail; . "$1/sshd.sh"; sshd_ports_listening 22; echo "rc=$?"' _ "${LIB}"
+    [ "$output" = "rc=1" ]
 }
