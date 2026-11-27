@@ -3295,6 +3295,33 @@ _row() { grep -E "  $1 +${TMP}/" <<< "$output" || true; }
     ! ip_in_range 10.1.5.7 10.0.0.0 16
 }
 
+@test "derive_network_addr rejects a non-canonical prefix instead of computing a wrong network" {
+    . "${LIB}/net.sh"
+    local c
+    for c in 09 08 33 40 00 '' -1 1.5 ' 8'; do
+        run derive_network_addr 10.0.0.1 "$c"
+        [ "$status" -ne 0 ]
+        [ -z "$output" ]
+    done
+    [ "$(derive_network_addr 10.0.0.1 8)"  = "10.0.0.0" ]
+    [ "$(derive_network_addr 10.0.0.1 0)"  = "0.0.0.0" ]
+    [ "$(derive_network_addr 10.0.0.1 32)" = "10.0.0.1" ]
+}
+
+@test "ip_in_range answers 2 (not 'inside') for a prefix the arithmetic cannot read" {
+    . "${LIB}/net.sh"
+    # The bug: an outside address read as inside because both sides came back empty.
+    run ip_in_range 203.0.113.9 10.0.0.0 09
+    [ "$status" -eq 2 ]
+    run ip_in_range 203.0.113.9 192.128.0.0 09
+    [ "$status" -eq 2 ]
+    # A canonical prefix still decides membership, 0 in and 1 out.
+    run ip_in_range 10.0.5.7 10.0.0.0 16
+    [ "$status" -eq 0 ]
+    run ip_in_range 203.0.113.9 10.0.0.0 16
+    [ "$status" -eq 1 ]
+}
+
 # ── oui.sh ────────────────────────────────────────────────────────────────────
 
 @test "oui_normalize accepts every common separator style" {
