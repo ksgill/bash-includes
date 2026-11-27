@@ -7,8 +7,10 @@
 # open them in a firewall, compare the configured and the listening set,
 # leave 22 out, treat a missing sshd as "nothing to open" or as an error — is
 # the caller's. Each function prints ports one per line, numeric, sorted and
-# unique, and prints nothing for a source that fails; the two that can tell
-# "nothing configured" from "could not read" return non-zero for the latter.
+# unique, and prints nothing for a source that fails. The configured and the
+# listening readers return non-zero when their source could not be read
+# (sshd -T, ss), which is not the same as "nothing there"; the socket readers
+# return 1 when ssh.socket is not active.
 # stderr is left alone (sshd -T names the line it rejects): a caller that
 # wants silence redirects it.
 #
@@ -37,12 +39,14 @@
 # applies a drop policy: does the SSH session it is running in keep an
 # accept rule? sshd_session_covered answers it for a server address and
 # port against the endpoints the readers print (the rule the two VPN
-# builders each carried as session_covered, FA-fleet-024).
+# builders each carried as session_covered, FA-fleet-024). And one before
+# that: did the session reach sshd from this host itself, through a local
+# forwarder whose outside port nobody here knows? sshd_session_forwarded.
 #
 # Lifted from openvpn-bld, wireguard-bld and sys-bld, which carried three
 # readers of the same output (FA-fleet-020).
 #
-# Depends on: nothing (sudo, sshd, systemctl, ss and awk directly).
+# Depends on: nothing (sudo, sshd, systemctl, ss, ip and awk directly).
 
 [[ -n "${_LIB_SSHD_SOURCED:-}" ]] && return 0
 _LIB_SSHD_SOURCED=1
@@ -151,8 +155,8 @@ _sshd_split_endpoint() {
 #        port as iifname; the unscoped wildcard that sshd -T and Listen=
 #        report for the same listener keeps the port open through the
 #        union.) An IPv4-mapped IPv6 address (::ffff:10.8.0.1, how an IPv6
-#        socket that takes IPv4 names an IPv4 listener) is matched as the
-#        IPv4 address.
+#        socket that takes IPv4 names an IPv4 listener; ::ffff:a08:1 is the
+#        same address) is matched as the IPv4 address.
 #   2  the address, or the family wildcard, cannot be reached through a
 #      table of that family (an IPv6 address or :: and family ip; IPv4 or
 #      0.0.0.0 and ip6): the caller writes no rule for it there. That is
@@ -194,9 +198,14 @@ sshd_endpoint_match() {
     # of their own family, a protocol match in inet, 2 in the other family.
     local v4_any='' v6_any=''
     case "${family}" in inet) v4_any='meta nfproto ipv4 '; v6_any='meta nfproto ipv6 ' ;; esac
-    # An IPv4-mapped address names an IPv4 listener.
-    if [[ "${addr}" =~ ^::[Ff][Ff][Ff][Ff]:([0-9.]+)$ ]]; then
-        addr="${BASH_REMATCH[1]}"
+    # An IPv4-mapped address names an IPv4 listener, in whichever notation
+    # it is written (::ffff:10.8.0.1, ::ffff:a08:1, 0:0:0:0:0:ffff:a08:1).
+    # Decided by _sshd_addr_key, the form sshd_session_covered compares in:
+    # an address that keys as IPv4 there and got an ip6 rule here would be
+    # "covered" by a rule no IPv4 packet matches.
+    if [[ "${addr}" == *:* ]]; then
+        o="$(_sshd_addr_key "${addr}")"
+        [[ "${o}" == *:* ]] || addr="${o}"
     fi
     if [[ "${addr}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
         for o in "${BASH_REMATCH[@]:1:4}"; do
@@ -229,20 +238,105 @@ sshd_endpoint_match() {
 }
 
 # ── _sshd_addr_key <address> ──────────────────────────────────────────────────
-# The form two addresses are compared in: a "%scope" removed, an IPv4-mapped
-# IPv6 address (::ffff:a.b.c.d) unmapped, hexadecimal digits in lower case.
-# SSH_CONNECTION's server address and the readers' listener addresses can
-# each carry a scope or the mapped form (sshd prints a dual-stack socket's
-# IPv4 peer mapped). Two spellings of one IPv6 address (2001:db8::1 and
-# 2001:db8:0:0::1) still compare unequal. Private: sshd_session_covered is
-# its caller.
+# The form two addresses are compared in. A "%scope" is removed and
+# hexadecimal digits are lower-cased; an IPv6 address is then written out in
+# full, eight groups without leading zeros joined by ":" (so 2001:db8::1,
+# 2001:0db8::1 and 2001:db8:0:0::1 are one key, and every spelling of the
+# any-address is 0:0:0:0:0:0:0:0), a dotted-quad tail (64:ff9b::192.0.2.1)
+# read as its two groups, and an IPv4-mapped address (::ffff:a.b.c.d or
+# ::ffff:0a08:1) unmapped to the dotted quad. SSH_CONNECTION's addresses and
+# the readers' listener addresses can each carry a scope or the mapped form
+# (sshd prints a dual-stack socket's IPv4 peer mapped), and an operator may
+# have written ListenAddress in any spelling.
+# A key is for comparing, never for printing or for a rule. Anything that
+# does not read as an IPv6 address (a name, "*", an IPv4 address, a
+# malformed string) comes back as it was given, lower-cased and unscoped, so
+# two such strings are equal only when they are the same string: unequal is
+# the "not covered" answer, which keeps a drop rule out.
+# Private: sshd_session_covered and sshd_session_forwarded are its callers.
 _sshd_addr_key() {
-    local LC_ALL=C a="${1%%%*}"
+    local LC_ALL=C a="${1%%%*}" raw head tail g out="" i n
+    local o='0|[1-9][0-9]{0,2}'
+    local -a hg=() tg=() all=()
     a="${a,,}"
-    if [[ "${a}" =~ ^::ffff:([0-9.]+)$ ]]; then
-        a="${BASH_REMATCH[1]}"
+    raw="${a}"
+    # Only the characters an IPv6 address is written in from here on; a
+    # string with anything else (a newline included: read below takes one
+    # line) is not one.
+    if [[ "${a}" != *:* || ! "${a}" =~ ^[0-9a-f:.]+$ ]]; then
+        printf '%s\n' "${raw}"
+        return 0
     fi
-    printf '%s\n' "${a}"
+    # A dotted-quad tail is the last two groups. Its octets are plain
+    # decimal: 010 is 8 to inet_aton and refused by inet_pton, so it is not
+    # read here either.
+    if [[ "${a}" =~ ^(.*:)(${o})\.(${o})\.(${o})\.(${o})$ ]]; then
+        head="${BASH_REMATCH[1]}"
+        for i in 2 3 4 5; do
+            if (( 10#${BASH_REMATCH[i]} > 255 )); then
+                printf '%s\n' "${raw}"
+                return 0
+            fi
+        done
+        printf -v g '%x:%x' \
+            "$(( 10#${BASH_REMATCH[2]} * 256 + 10#${BASH_REMATCH[3]} ))" \
+            "$(( 10#${BASH_REMATCH[4]} * 256 + 10#${BASH_REMATCH[5]} ))"
+        a="${head}${g}"
+    fi
+    if [[ "${a}" == *::* ]]; then
+        head="${a%%::*}"
+        tail="${a#*::}"
+        # "::" stands for at least one group. A second "::" leaves an empty
+        # group in the tail, which the group test below refuses.
+        [[ -z "${head}" ]] || IFS=: read -r -a hg <<< "${head}"
+        [[ -z "${tail}" ]] || IFS=: read -r -a tg <<< "${tail}"
+        n=$(( 8 - ${#hg[@]} - ${#tg[@]} ))
+        if (( n < 1 )); then
+            printf '%s\n' "${raw}"
+            return 0
+        fi
+        all=("${hg[@]}")
+        for (( i = 0; i < n; i++ )); do all+=(0); done
+        all+=("${tg[@]}")
+    else
+        IFS=: read -r -a all <<< "${a}"
+    fi
+    # A leading or trailing single ":" leaves an empty group, which the
+    # group test below refuses; so does anything that is not hexadecimal.
+    if (( ${#all[@]} != 8 )) || [[ "${a}" == :[!:]* || "${a}" == *[!:]: ]]; then
+        printf '%s\n' "${raw}"
+        return 0
+    fi
+    for g in "${all[@]}"; do
+        if [[ ! "${g}" =~ ^[0-9a-f]{1,4}$ ]]; then
+            printf '%s\n' "${raw}"
+            return 0
+        fi
+        printf -v g '%x' "$(( 16#${g} ))"
+        out+="${out:+:}${g}"
+    done
+    if [[ "${out}" =~ ^0:0:0:0:0:ffff:([0-9a-f]+):([0-9a-f]+)$ ]]; then
+        i=$(( 16#${BASH_REMATCH[1]} ))
+        n=$(( 16#${BASH_REMATCH[2]} ))
+        printf '%d.%d.%d.%d\n' "$(( i >> 8 ))" "$(( i & 255 ))" "$(( n >> 8 ))" "$(( n & 255 ))"
+        return 0
+    fi
+    printf '%s\n' "${out}"
+}
+
+# ── _sshd_key_is_addr <key> ───────────────────────────────────────────────────
+# Whether an _sshd_addr_key result is an address: a dotted quad of plain
+# decimal octets up to 255, or the eight-group IPv6 form the key writes. A
+# name, "*", an empty string or a malformed address is not. Private.
+_sshd_key_is_addr() {
+    local key="${1:-}" o='0|[1-9][0-9]{0,2}' i
+    if [[ "${key}" =~ ^(${o})\.(${o})\.(${o})\.(${o})$ ]]; then
+        for i in 1 2 3 4; do
+            (( 10#${BASH_REMATCH[i]} <= 255 )) || return 1
+        done
+        return 0
+    fi
+    [[ "${key}" =~ ^[0-9a-f]{1,4}(:[0-9a-f]{1,4}){7}$ ]]
 }
 
 # ── sshd_session_covered <server address> <port> <endpoint>... ────────────────
@@ -278,6 +372,8 @@ _sshd_addr_key() {
 # port that is not a number is answered 1 (not covered) for the same reason.
 sshd_session_covered() {
     local saddr="$1" sport="$2" skey sscope="" v6=false endpoint addr port key rc
+    # The endpoints are split on blanks whatever the caller's IFS is.
+    local IFS=$' \t\n'
     shift 2
     # No answer for no question: an empty address or a port that is not a
     # number would otherwise match an endpoint with no port field, or read
@@ -315,6 +411,64 @@ sshd_session_covered() {
         # Left: a scoped rule that is not this address, or an address of
         # the other family (no rule for this session either way).
     done
+    return 1
+}
+
+# ── sshd_session_forwarded <client address> <server address> ──────────────────
+# Whether an SSH session with these SSH_CONNECTION addresses (fields 1 and 3)
+# reached sshd from this host itself rather than straight from the network:
+# a local forwarder in front of sshd (sslh, stunnel, haproxy), or a login
+# from the host to itself. Returns 0 when it did, 1 when it did not, and 2
+# when that could not be decided (a client address that is empty or not an
+# address, or the host's addresses could not be read); nothing is printed.
+#
+# Why a caller asks: the port such a session shows (SSH_CONNECTION field 4)
+# is the forwarder's connection to sshd, not the port the operator logs in
+# on from outside (443 for sslh, say). A firewall rule set built from the
+# session's port would accept the inner port and leave the outer one out;
+# `ct state established` keeps the current session alive and the next login
+# fails. The caller cannot repair that, it does not know the outer port; it
+# can keep its drop rule out and say why. 2 is to be treated like 0 for that
+# purpose: "not forwarded" is the answer that lets a drop rule through.
+#
+# The test: either address is loopback (127.0.0.0/8, ::1, the mapped form),
+# or the client address is one of the host's own (`ip -o addr show`, read
+# without root, compared through _sshd_addr_key so the spelling and a scope
+# do not matter). A connection whose source is a local address was made on
+# this host: a forwarder that reaches sshd on a LAN address
+# (`sslh --ssh 192.0.2.10:22`) has the same local source as destination,
+# which the loopback test alone read as a direct login.
+# What it cannot see, each answered 1: a transparent forwarder (sslh
+# --transparent, haproxy with `source 0.0.0.0 usesrc clientip`) hands sshd
+# the real client address, and that session is indistinguishable from a
+# direct one; a forwarder whose source address is local by a route rather
+# than assigned to an interface (`ip route add local … dev lo`, TPROXY,
+# IPVS) is not in `ip addr`; and with sshd in a container or a network
+# namespace and the forwarder on the host, the forwarder's address belongs
+# to the other namespace.
+sshd_session_forwarded() {
+    local client="${1:-}" server="${2:-}" ckey skey addrs fam cidr key
+    # The lines of `ip` are split on blanks whatever the caller's IFS is:
+    # under IFS=$'\n\t' each line would land whole in the first field, no
+    # line would read as an address, and the answer would be 1.
+    local IFS=$' \t\n'
+    ckey="$(_sshd_addr_key "${client}")"
+    skey="$(_sshd_addr_key "${server}")"
+    for key in "${ckey}" "${skey}"; do
+        [[ ! "${key}" =~ ^127\.[0-9]+\.[0-9]+\.[0-9]+$ && "${key}" != 0:0:0:0:0:0:0:1 ]] || return 0
+    done
+    # A client that is not an address (empty, a name, "*", 192.0.2.010) is
+    # not one this host can be asked about.
+    _sshd_key_is_addr "${ckey}" || return 2
+    addrs="$(PATH="${PATH}:/usr/sbin:/sbin" ip -o addr show 2>/dev/null)" || return 2
+    [[ -n "${addrs}" ]] || return 2
+    # "<index>: <ifname> <inet|inet6> <address>[/<prefix>] ...": the address
+    # has no prefix on a point-to-point line (`inet 10.0.0.1 peer 10.0.0.2/32`).
+    while read -r _ _ fam cidr _; do
+        [[ "${fam}" == inet || "${fam}" == inet6 ]] || continue
+        key="$(_sshd_addr_key "${cidr%%/*}")"
+        [[ "${key}" != "${ckey}" ]] || return 0
+    done <<< "${addrs}"
     return 1
 }
 
@@ -415,17 +569,27 @@ sshd_endpoints_socket() {
 # name can carry a forged ',pid=<N>,fd=<M>'; a pid counts only when ',fd=<M>'
 # is followed by ')', and a name cannot contain ')' (ss reads it from
 # /proc/<pid>/stat and stops at the first ')'; iproute2 6.19.0).
-# A failing ss prints nothing (and so disagrees with any configured port).
+# Returns non-zero, printing nothing, when ss itself fails (not installed,
+# sudo refused): "could not look" is then not the same answer as "nothing is
+# listening" (status 0, no output), and a caller that drives a drop rule from
+# the result must treat the first as unknown, never as an empty set.
 sshd_ports_listening() {
-    _sshd_listening_locals "$@" | _sshd_split_endpoint | awk '{ print $2 }' | sshd_valid_ports
+    local locals=""
+    locals="$(_sshd_listening_locals "$@")" || return 1
+    [[ -n "${locals}" ]] || return 0
+    _sshd_split_endpoint <<< "${locals}" | awk '{ print $2 }' | sshd_valid_ports
 }
 
 # ── sshd_endpoints_listening [<ssh.socket port>...] ───────────────────────────
 # sshd_ports_listening with the address: "<address> <port>" per line as the
 # other *_endpoints_* functions print it, "*" for ss's any-address form. The
-# same listeners count, by the same pids.
+# same listeners count, by the same pids, and a failing ss is the same
+# non-zero return with no output.
 sshd_endpoints_listening() {
-    _sshd_listening_locals "$@" | _sshd_split_endpoint | sshd_valid_endpoints
+    local locals=""
+    locals="$(_sshd_listening_locals "$@")" || return 1
+    [[ -n "${locals}" ]] || return 0
+    _sshd_split_endpoint <<< "${locals}" | sshd_valid_endpoints
 }
 
 # ── _sshd_listening_locals [<ssh.socket port>...] ─────────────────────────────
@@ -435,13 +599,14 @@ sshd_endpoints_listening() {
 # hold is on a socket port; the callers parse the field properly, through
 # _sshd_split_endpoint, so a Local form that function does not read drops
 # the listener from both the port and the endpoint set: keep the two in
-# step (every form ss prints is listed there).
+# step (every form ss prints is listed there). Returns 1 with no output when
+# ss fails; the two readers above pass that on.
 _sshd_listening_locals() {
     # IFS is local so "$*" joins the socket ports with a space whatever the
     # caller set it to; the awk index() below depends on that.
     local master="" ss_out="" IFS=' '
     master="$(sshd_master_pid)"
-    ss_out="$(_sshd_root ss -Htlnp)" || ss_out=""
+    ss_out="$(_sshd_root ss -Htlnp)" || return 1
     awk -v sock=" $* " -v master="${master}" '
         function held_by(pid) { return pid != "" && $0 ~ (",pid=" pid ",fd=[0-9]+\\)") }
         { a = $4; sub(/.*:/, "", a)
