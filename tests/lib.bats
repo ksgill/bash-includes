@@ -3308,6 +3308,78 @@ _row() { grep -E "  $1 +${TMP}/" <<< "$output" || true; }
     [ "$(derive_network_addr 10.0.0.1 32)" = "10.0.0.1" ]
 }
 
+# The address half of FA-bash-includes-021, found by the v1.18.0 review: the
+# octets went into $(( )) unchecked, so an address could run a command, a
+# short one counted its missing octets as 0 and 010 was read as octal 8.
+# Mutation: the _net_ipv4_ok line out of derive_network_addr → the marker
+# file appears and "10.1" masks to 10.0.0.0.
+@test "derive_network_addr refuses an address that is not four plain decimal octets, and runs nothing from it" {
+    . "${LIB}/net.sh"
+    local a
+    cd "${TMP}"
+    for a in '10.0.0.a[$(touch pwned)]' 'a[$(touch pwned)].0.0.1' '10.1' '10.1.2' '10.1.2.3.4' '' \
+             '010.1.1.1' '10.01.1.1' '256.0.0.1' '10.0.0.256' '1000.0.0.1' '10.0.0.-1' '10.0.0.0x1' \
+             ' 10.0.0.1' '10.0.0.1 ' '10..0.1' '10.0.0.1/8' $'10.0.0.1\n10.0.0.2'; do
+        run derive_network_addr "$a" 8
+        [ "$status" -eq 1 ] || { echo "accepted: '$a' -> $output"; false; }
+        [ -z "$output" ]
+    done
+    [ ! -e "${TMP}/pwned" ]
+    [ "$(derive_network_addr 0.0.0.0 0)" = "0.0.0.0" ]
+    [ "$(derive_network_addr 255.255.255.255 32)" = "255.255.255.255" ]
+    [ "$(derive_network_addr 100.64.0.9 10)" = "100.64.0.0" ]
+}
+
+@test "ip_in_range answers 2 for an address it cannot read: a short or octal-looking one is not 'inside'" {
+    . "${LIB}/net.sh"
+    cd "${TMP}"
+    # Each of these was 0 (inside) before.
+    run ip_in_range 10.1 10.1.0.0 16
+    [ "$status" -eq 2 ]
+    run ip_in_range '' 0.0.0.0 0
+    [ "$status" -eq 2 ]
+    run ip_in_range 010.1.1.1 8.1.0.0 16
+    [ "$status" -eq 2 ]
+    run ip_in_range 10.1.2.3 10.1 16
+    [ "$status" -eq 2 ]
+    run ip_in_range '10.1.0.a[$(touch pwned)]' 10.1.0.0 16
+    [ "$status" -eq 2 ]
+    [ ! -e "${TMP}/pwned" ]
+    # Called directly, not through run: the status is the function's own.
+    local rc=0
+    ip_in_range 09.1.1.1 9.1.0.0 16 || rc=$?
+    [ "$rc" -eq 2 ]
+}
+
+@test "mask_to_cidr and ranges_overlap refuse what is not an address or a prefix, and run nothing from it" {
+    . "${LIB}/net.sh"
+    local m rc
+    cd "${TMP}"
+    for m in '255.255.x[$(touch pwned)].0' '255.255.255' '255.255.255.0.0' '' '255.255.0255.0' '255.256.0.0'; do
+        run mask_to_cidr "$m"
+        [ "$status" -eq 1 ] || { echo "accepted: '$m' -> $output"; false; }
+        [ -z "$output" ]
+    done
+    # 2, not 0 or 1: an overlap test that cannot read its arguments has not
+    # found the ranges apart.
+    run ranges_overlap 10.0.0.0 16 10.0.5.0 'a[$(touch pwned)]'
+    [ "$status" -eq 2 ]
+    run ranges_overlap 10.0.0.0 'x[$(touch pwned)]' 10.0.5.0 24
+    [ "$status" -eq 2 ]
+    run ranges_overlap 10.0.0.0 16 10.0 16
+    [ "$status" -eq 2 ]
+    run ranges_overlap '10.0.0.a[$(touch pwned)]' 16 10.0.0.0 16
+    [ "$status" -eq 2 ]
+    run ranges_overlap 10.0.0.0 08 10.0.0.0 16
+    [ "$status" -eq 2 ]
+    run ranges_overlap 10.0.0.0 16 10.0.0.0 33
+    [ "$status" -eq 2 ]
+    [ ! -e "${TMP}/pwned" ]
+    rc=0; ranges_overlap 10.0.0.0 16 10.1.0.0 16 || rc=$?
+    [ "$rc" -eq 1 ]
+    ranges_overlap 10.0.0.0 15 10.1.0.0 16
+}
+
 @test "ip_in_range answers 2 (not 'inside') for a prefix the arithmetic cannot read" {
     . "${LIB}/net.sh"
     # The bug: an outside address read as inside because both sides came back empty.
@@ -3715,6 +3787,115 @@ EOF
     done
     # An ordinary text file stays a readable heredoc in the artifact.
     grep -qx 'line two' "${repo}/dist/emb.sh"
+}
+
+
+# FA-bash-includes-020: the embedded-data block runs ahead of the consumer's
+# own strict mode. An unchecked `mktemp -d` left BLD_EMBED_DIR empty when
+# TMPDIR was full, read-only or missing, and the next lines wrote
+# "/<embed path>" at the filesystem root. Every step now stops the script.
+@test "bld's embed block stops the artifact when the temp directory cannot be made" {
+    _bld_embed_fixture
+    local repo="${TMP}/bldembed"
+    run env TMPDIR="${TMP}/no-such-dir" bash "${repo}/dist/emb.sh" withnl.txt
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"emb.sh: cannot unpack the embedded data under ${TMP}/no-such-dir"* ]]
+    # The script body never ran, and nothing was attempted at the root.
+    [[ "$output" != *"line one"* ]]
+    [[ "$output" != *"mkdir:"* ]]
+    [[ "$output" != *"/data/"* ]]
+}
+
+@test "bld's embed block stops when mktemp answers success with nothing, or a path that is not a directory" {
+    _bld_embed_fixture
+    local repo="${TMP}/bldembed"
+    mkdir -p "${TMP}/stub"
+    printf '#!/bin/sh\nexit 0\n' > "${TMP}/stub/mktemp"
+    chmod +x "${TMP}/stub/mktemp"
+    run env PATH="${TMP}/stub:${PATH}" bash "${repo}/dist/emb.sh" withnl.txt
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot unpack the embedded data"* ]]
+    [[ "$output" != *"line one"* ]]
+
+    printf '#!/bin/sh\necho "%s"\n' "${TMP}/not-a-dir" > "${TMP}/stub/mktemp"
+    run env PATH="${TMP}/stub:${PATH}" bash "${repo}/dist/emb.sh" withnl.txt
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot unpack the embedded data"* ]]
+    [ ! -e "${TMP}/not-a-dir" ]
+}
+
+# The cleanup command is text the shell reads again at exit, and the path in
+# it carries TMPDIR. Unquoted inside "…", a TMPDIR named with $( ) ran that
+# command at exit (through cleanup.sh's eval), and one with a quote in it left
+# the directory behind. Both branches: the bare trap, and cleanup_push.
+# Mutation: %q back to "\"$BLD_EMBED_DIR\"" in the emitted line → the marker
+# appears in the cleanup_push half and the directory stays in both.
+@test "bld's embed block removes its directory, and runs nothing, under a TMPDIR whose name has a quote, a blank and a \$( )" {
+    _bld_embed_fixture
+    local repo="${TMP}/bldembed" odd left
+    odd="${TMP}/a b\"c\$(touch pwned)'d"
+    mkdir -p "${odd}"
+    cd "${TMP}"
+    run env TMPDIR="${odd}" bash "${repo}/dist/emb.sh" withnl.txt
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"line two"* ]]
+    [ ! -e "${TMP}/pwned" ]
+    left="$(find "${odd}" -mindepth 1 | wc -l)"
+    [ "$left" -eq 0 ]
+
+    # The same artifact with cleanup.sh's stack in front of it.
+    {
+        printf '#!/usr/bin/env bash\n'
+        cat "${LIB}/cleanup.sh"
+        sed 1d "${repo}/dist/emb.sh"
+    } > "${TMP}/emb-stack.sh"
+    grep -q 'cleanup_push "\$_bld_embed_rm"' "${TMP}/emb-stack.sh"
+    run env TMPDIR="${odd}" bash "${TMP}/emb-stack.sh" withnl.txt
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"line two"* ]]
+    [ ! -e "${TMP}/pwned" ]
+    left="$(find "${odd}" -mindepth 1 | wc -l)"
+    [ "$left" -eq 0 ]
+}
+
+@test "bld's embed block stops when a directory or a file cannot be written (full or read-only TMPDIR)" {
+    [ "$EUID" -ne 0 ] || skip "root writes through a 0500 directory"
+    _bld_embed_fixture
+    local repo="${TMP}/bldembed"
+    # mktemp succeeds, then the directory turns read-only: the mkdir fails.
+    mkdir -p "${TMP}/stub" "${TMP}/ro"
+    chmod 0500 "${TMP}/ro"
+    printf '#!/bin/sh\necho "%s"\n' "${TMP}/ro" > "${TMP}/stub/mktemp"
+    chmod +x "${TMP}/stub/mktemp"
+    run env PATH="${TMP}/stub:${PATH}" bash "${repo}/dist/emb.sh" withnl.txt
+    # (The artifact's own EXIT handler has removed the directory by now.)
+    [ ! -e "${TMP}/ro" ] || chmod 0700 "${TMP}/ro"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot unpack the embedded data"* ]]
+    [[ "$output" != *"line one"* ]]
+
+    # The directory exists but its files cannot be created: the write fails.
+    mkdir -p "${TMP}/ro2/data"
+    chmod 0500 "${TMP}/ro2/data"
+    printf '#!/bin/sh\necho "%s"\n' "${TMP}/ro2" > "${TMP}/stub/mktemp"
+    run env PATH="${TMP}/stub:${PATH}" bash "${repo}/dist/emb.sh" withnl.txt
+    [ ! -e "${TMP}/ro2/data" ] || chmod 0700 "${TMP}/ro2/data"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot unpack the embedded data"* ]]
+    [[ "$output" != *"line one"* ]]
+}
+
+@test "bld guards every line of the embed block, heredoc and base64 alike" {
+    _bld_embed_fixture
+    local dist="${TMP}/bldembed/dist/emb.sh"
+    # Both encodings are in the fixture (nonl.txt takes the base64 path).
+    grep -q '^cat > "\$BLD_EMBED_DIR/' "$dist"
+    grep -q '^base64 -d > "\$BLD_EMBED_DIR/' "$dist"
+    run grep -E '^(BLD_EMBED_DIR=|mkdir -p "\$BLD_EMBED_DIR|cat > "\$BLD_EMBED_DIR|base64 -d > "\$BLD_EMBED_DIR)' "$dist"
+    [ "$status" -eq 0 ]
+    while IFS= read -r line; do
+        [[ "$line" == *" || _bld_embed_fail" ]]
+    done <<< "$output"
 }
 
 

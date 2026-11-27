@@ -257,19 +257,36 @@ build_one() {
 
         if [[ ${#embeds[@]} -gt 0 ]]; then
             printf '# ─── embedded data ──────────────────────────────────────\n'
-            printf 'BLD_EMBED_DIR="$(mktemp -d)"\n'
+            # This block runs at the top level of the artifact, ahead of the
+            # consumer's own `set -euo pipefail`, so nothing here stops on an
+            # error unless it says so. Every step is checked: with TMPDIR
+            # full, read-only or missing, an unchecked mktemp left
+            # BLD_EMBED_DIR empty and the mkdir/cat below wrote at the
+            # filesystem root as whoever ran the script.
+            printf '_bld_embed_fail() {\n'
+            printf '    printf '"'"'%%s: cannot unpack the embedded data under %%s\\n'"'"' "${0##*/}" "${TMPDIR:-/tmp}" >&2\n'
+            printf '    exit 1\n'
+            printf '}\n'
+            printf 'BLD_EMBED_DIR="$(mktemp -d)" || _bld_embed_fail\n'
+            printf '[[ -n "$BLD_EMBED_DIR" && -d "$BLD_EMBED_DIR" ]] || _bld_embed_fail\n'
             # cleanup.sh owns the EXIT trap; use it when present so we do not
-            # clobber the handler stack with a second trap.
+            # clobber the handler stack with a second trap. Either way the
+            # command is text the shell reads again at exit, so the path goes
+            # in %q-quoted: it carries TMPDIR, and a quote or a $( ) in that
+            # name must stay a name. Fixed here as well, so the directory
+            # removed is the one made above whatever the variable holds later.
+            printf 'printf -v _bld_embed_rm '"'"'rm -rf -- %%q'"'"' "$BLD_EMBED_DIR"\n'
             printf 'if declare -f cleanup_push >/dev/null 2>&1; then\n'
-            printf '    cleanup_push "rm -rf \\"$BLD_EMBED_DIR\\""\n'
+            printf '    cleanup_push "$_bld_embed_rm"\n'
             printf 'else\n'
-            printf '    trap '"'"'rm -rf "$BLD_EMBED_DIR"'"'"' EXIT\n'
+            printf '    trap "$_bld_embed_rm" EXIT\n'
             printf 'fi\n'
+            printf 'unset _bld_embed_rm\n'
 
             local f rel
             for f in "${embeds[@]}"; do
                 rel="${f#"${repo}"/}"
-                printf 'mkdir -p "$BLD_EMBED_DIR/%s"\n' "$(dirname -- "$rel")"
+                printf 'mkdir -p -- "$BLD_EMBED_DIR/%s" || _bld_embed_fail\n' "$(dirname -- "$rel")"
 
                 # A heredoc cannot carry NUL bytes or invalid UTF-8, so binary
                 # files (icons, keyrings) are base64-encoded. grep -I is the
@@ -284,11 +301,11 @@ build_one() {
                         && [[ -z "$(tail -c 1 -- "$f")" ]]; }; then
                     grep -q -F "$EMBED_EOF" "$f" \
                         && die "${f}: contains the embed delimiter ${EMBED_EOF}"
-                    printf "cat > \"\$BLD_EMBED_DIR/%s\" <<'%s'\n" "$rel" "$EMBED_EOF"
+                    printf "cat > \"\$BLD_EMBED_DIR/%s\" <<'%s' || _bld_embed_fail\n" "$rel" "$EMBED_EOF"
                     cat "$f"
                     printf '%s\n' "$EMBED_EOF"
                 else
-                    printf "base64 -d > \"\$BLD_EMBED_DIR/%s\" <<'%s'\n" "$rel" "$EMBED_EOF"
+                    printf "base64 -d > \"\$BLD_EMBED_DIR/%s\" <<'%s' || _bld_embed_fail\n" "$rel" "$EMBED_EOF"
                     base64 "$f"
                     printf '%s\n' "$EMBED_EOF"
                 fi
