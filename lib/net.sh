@@ -36,6 +36,10 @@ mask_to_cidr() {
 # in some bash versions.
 derive_network_addr() {
     local ip="$1" cidr="$2"
+    # A prefix the arithmetic below cannot read — a leading zero (09, 08: "value
+    # too great for base"), empty, or past 32 — must fail here, not print
+    # nothing and let ip_in_range read "" == "" as a match (FA-bash-includes-021).
+    [[ "$cidr" =~ ^(0|[1-9]|[12][0-9]|3[0-2])$ ]] || return 1
     local o1 o2 o3 o4
     IFS='.' read -r o1 o2 o3 o4 <<< "${ip}"
     local -i ipint=$(( (o1 << 24) | (o2 << 16) | (o3 << 8) | o4 ))
@@ -67,9 +71,15 @@ ranges_overlap() {
 
 # ── ip_in_range <ip> <net> <cidr> ─────────────────────────────────────────────
 # True (0) when <ip> falls inside <net>/<cidr>.
+# Returns 0 in range, 1 out of range, 2 when it cannot decide — the prefix is
+# one derive_network_addr rejects. 2 is kept distinct from 1 so a caller that
+# must not guess can tell "outside" from "unanswerable"; both are false to an
+# `if` or `||`, so an existing `ip_in_range … || die` still fails safe.
 ip_in_range() {
-    local ip="$1" net="$2" cidr="$3"
-    [[ "$(derive_network_addr "$ip" "$cidr")" == "$(derive_network_addr "$net" "$cidr")" ]]
+    local ip="$1" net="$2" cidr="$3" a b
+    a="$(derive_network_addr "$ip" "$cidr")"  || return 2
+    b="$(derive_network_addr "$net" "$cidr")" || return 2
+    [[ -n "$a" && "$a" == "$b" ]]
 }
 
 
