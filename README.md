@@ -35,7 +35,7 @@ lib/mac.sh            read an interface's MAC address; set it and read it back, 
 lib/netdev.sh         an interface's existence, IFF_UP state and wireless phy; the modes a phy supports
 lib/nft.sh            jq programs over nft's JSON listings: chain policy, other forward users, filter family, jump handles
 lib/nftchain.sh       a root-run hook's own chains: fresh at start, jumps by handle and deleted at stop, the forward policy; status tokens, no logging
-lib/sshd.sh           the SSH ports and endpoints sshd is configured for (sshd -T), ssh.socket listens on, and sshd actually holds (ss); an endpoint's nft address match; whether the session keeps a rule
+lib/sshd.sh           the SSH ports and endpoints sshd is configured for (sshd -T), ssh.socket listens on, and sshd actually holds (ss); an endpoint's nft address match; whether the session keeps a rule, and whether it came through a local forwarder
 lib/git.sh            git identity, GitHub ssh stanza, pinned host key
 bin/provision-report  read and verify the change journal
 bin/bld               resolve # include: directives into a self-contained script
@@ -384,7 +384,12 @@ script, and de-duplication is the builder's job.
 
 `# embed:` inlines data files as heredocs, extracted to a temp directory at run
 time and exposed as `$BLD_EMBED_DIR`, so a script that reads manifests is still
-a single file.
+a single file. The extraction runs when the artifact starts, on every run,
+before the script's own first line; if the directory cannot be made or a file
+cannot be written (`TMPDIR` full, read-only or missing) the artifact prints
+`<script>: cannot unpack the embedded data under <TMPDIR>` and exits 1 without
+running the script. A unit that runs such a script on a read-only root sets
+`Environment=TMPDIR=/run`.
 
 Each build stamps `git describe --tags --always --dirty` into `SCRIPT_VERSION`,
 which the change journal records — so an entry says not just what changed but
@@ -451,6 +456,94 @@ refused with a warning that names the component in the way, and nothing is
 created. An existing file at the path is reused only if it is a regular file
 owned by the invoking user; a link or anything else there is never written
 through.
+
+## Changes in v1.18.0
+
+Five open findings closed in the library. One new function; the rest are
+answers that were wrong or missing in a failure case. What a consumer has to
+look at on its re-pin is in the last paragraph.
+
+- **`sshd.sh`: `sshd_ports_listening` and `sshd_endpoints_listening` return
+  1 when `ss` itself fails** (not installed, sudo refused), printing nothing
+  (FA-bash-includes-019). Until now that was status 0 with no output, the
+  same answer as "ss ran and no SSH listener is there"; a caller that builds
+  a drop rule from the set could not tell "nothing listens" from "could not
+  look". Status 0 with no output now means only the former. Both are decided
+  inside the function, so the status does not depend on the caller's
+  `pipefail`.
+- **`sshd.sh`: `sshd_session_forwarded <client address> <server address>`**
+  (new) — whether the session with these `SSH_CONNECTION` addresses (fields
+  1 and 3) reached sshd from this host itself: 0 when either address is
+  loopback or the client address is one of the host's own (`ip -o addr
+  show`, no root), 1 when not, 2 when it cannot be decided (no client
+  address; the host's addresses unreadable). The three builders each knew a
+  local forwarder (sslh, stunnel, haproxy) only by a loopback server
+  address; one that reaches sshd on a LAN address (`sslh --ssh
+  192.0.2.10:22`) read as a direct login on 22, and the rule set left the
+  forwarder's real port out (FA-openvpn-bld-046, FA-wireguard-bld-028). A
+  client that is not an address (a name, `*`, `192.0.2.010`) is 2, never 1. A
+  caller treats 2 like 0: "not forwarded" is the answer that lets a drop
+  rule through. It does not depend on the caller's `IFS`. What it cannot
+  see, each answered 1: a transparent forwarder (it hands sshd the real
+  client address), a forwarder whose source address is local by a route
+  rather than assigned to an interface (AnyIP, TPROXY, IPVS), and a
+  forwarder on the host in front of an sshd in a container or network
+  namespace.
+- **`sshd.sh`: `sshd_session_covered` compares IPv6 addresses by value, not
+  by spelling.** The private key both sides are reduced to now writes an
+  IPv6 address out in full (eight groups, no leading zeros), reads a
+  dotted-quad tail as its two groups and unmaps `::ffff:` in either
+  notation, so a session on `2001:db8::5` is covered by `ListenAddress
+  2001:0db8::5` or `2001:db8:0:0::5` (FA-wireguard-bld-028). Until now those
+  compared unequal: the fail-safe direction (the drop line stayed
+  commented), and a surprise. A string that is not an IPv6 address is not
+  repaired into one; it equals only itself, as before. `sshd_endpoint_match`
+  reads a mapped address through the same key, so `::ffff:a08:1` gets the
+  `ip daddr 10.8.0.1` rule that `::ffff:10.8.0.1` always got: the function
+  that answers "covered" and the one that writes the rule agree on which
+  family an address is.
+- **`net.sh`: nothing reaches shell arithmetic unchecked, and "could not
+  decide" is its own answer** (FA-bash-includes-021). `derive_network_addr`
+  took its prefix and its four octets straight into `$(( ))`, which
+  evaluates what it is given: an address or prefix of `a[$(cmd)]` ran
+  `cmd`, `10.1` counted its missing octets as 0, `010.1.1.1` was octal 8,
+  a prefix of `08` printed nothing and one of `33` printed `0.0.0.0` for
+  every address, after which `ip_in_range` compared two equal strings and
+  answered 0, "inside". Now an address is
+  four plain decimal octets 0-255 without leading zeros and a prefix a plain
+  decimal 0-32, or the function returns 1 and prints nothing; `mask_to_cidr`
+  refuses a mask the same way. `ip_in_range` answers 0 inside, 1 outside, 2
+  when an address or the prefix cannot be read; `ranges_overlap` answers 0
+  overlap, 1 apart, 2 likewise.
+- **`bld`: the embedded-data block stops the artifact when it cannot
+  unpack** (FA-bash-includes-020). The block runs at the top of the built
+  script, ahead of the consumer's own `set -euo pipefail`, and its `mktemp
+  -d` was unchecked: with `TMPDIR` full, read-only or missing,
+  `BLD_EMBED_DIR` was empty and the next lines ran `mkdir -p /<dir>` and
+  `cat > /<file>` at the filesystem root as whoever ran the script. Every
+  step (`mktemp`, each `mkdir`, each file) now ends in `|| _bld_embed_fail`,
+  which prints `<script>: cannot unpack the embedded data under <TMPDIR>`
+  and exits 1. The cleanup command for that directory carries its path
+  `%q`-quoted: it is text the shell reads again at exit, and a `TMPDIR`
+  whose name held a quote or a `$( )` was read as shell. Not done: unpacking lazily, on first use. `BLD_EMBED_DIR` is
+  read directly by eight consumers, so that is a change of contract for all
+  of them, and the cost it would save (a `mktemp` and a few small writes per
+  run) has one known sufferer, cell-pi-setup's once-a-minute watchdog, which
+  already points `TMPDIR` at `/run`.
+
+**On a re-pin.** The new status of the listening readers changes nothing
+until the caller reads it. A consumer that calls one bare under `set -e`
+now stops when `ss` fails; one that wrote `|| listening=""`, or reads it
+through `mapfile < <(…)`, still takes "could not look" for "nothing
+listens", which is the case the status exists for: the four callers
+(sys-bld, openvpn-bld, wireguard-bld, chain-link-bld) each need the
+non-zero return treated as "unknown, no drop rule". A consumer that tested
+`ip_in_range` with `if`/`||` treats 2 as "not inside", which is the safe
+reading; one that refuses on `ranges_overlap` has to refuse on 2 as well
+(`if ranges_overlap …` alone reads 2 as "no overlap"), and an address with
+a leading zero in an octet, accepted until now, is refused by
+`derive_network_addr` and `mask_to_cidr`. Every consumer with `# embed:`
+gets the checked block on its next build; nothing in the source changes.
 
 ## Changes in v1.17.0
 
