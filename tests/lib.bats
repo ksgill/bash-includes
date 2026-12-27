@@ -3481,6 +3481,64 @@ _row() { grep -E "  $1 +${TMP}/" <<< "$output" || true; }
     [ "$status" -ne 0 ]
 }
 
+@test "oui_update: with the ieee-data package's updater present and the package's file, it runs update-ieee-data -f -q and nothing is downloaded" {
+    . "${LIB}/journal.sh"
+    . "${LIB}/oui.sh"
+    export _OUI_PKG_DIR="${TMP}/ieee" OUI_FILE="${TMP}/ieee/oui.txt"
+    mkdir -p "${TMP}/ieee" "${TMP}/bin"
+    printf '%s\n' '00-11-22   (hex)		Old Corp' > "$OUI_FILE"
+    cat > "${TMP}/bin/update-ieee-data" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${TMP}/updater.calls"
+printf '%s\n' '00-11-22   (hex)		New Corp' '001122     (base 16)		New Corp' > "${OUI_FILE}"
+EOF
+    chmod +x "${TMP}/bin/update-ieee-data"
+    # shellcheck disable=SC2317
+    curl() { echo "curl $*" >> "${TMP}/curl.calls"; return 1; }
+    # shellcheck disable=SC2317
+    wget() { echo "wget $*" >> "${TMP}/curl.calls"; return 1; }
+    export -f curl wget
+    PATH="${TMP}/bin:${PATH}" run oui_update
+    [ "$status" -eq 0 ]
+    [ "$(cat "${TMP}/updater.calls")" = "-f -q" ]
+    [ ! -e "${TMP}/curl.calls" ]
+    grep -q 'New Corp' "$OUI_FILE"
+    [[ "$output" == *"update-ieee-data"* ]]
+    [[ "$output" == *"OUI database updated"* ]]
+    # A failing updater is reported and nothing else is tried.
+    printf '#!/usr/bin/env bash\nexit 3\n' > "${TMP}/bin/update-ieee-data"
+    PATH="${TMP}/bin:${PATH}" run oui_update
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"update-ieee-data failed"* ]]
+    [ ! -e "${TMP}/curl.calls" ]
+}
+
+@test "oui_update: with no package updater, or an OUI_FILE outside the package directory, the download path is used and a bad download never replaces the database" {
+    . "${LIB}/oui.sh"
+    export _OUI_PKG_DIR="${TMP}/ieee" OUI_FILE="${TMP}/elsewhere/oui.txt" OUI_URL="https://example.invalid/oui.txt"
+    mkdir -p "${TMP}/elsewhere" "${TMP}/bin"
+    printf '%s\n' '00-11-22   (hex)		Old Corp' > "$OUI_FILE"
+    # An updater exists, but the file is not the package's: it must not be used.
+    printf '#!/usr/bin/env bash\necho used >> "%s/updater.calls"\n' "$TMP" > "${TMP}/bin/update-ieee-data"
+    chmod +x "${TMP}/bin/update-ieee-data"
+    # shellcheck disable=SC2317
+    curl() { local out; while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && out="$2"; shift; done; printf '%s\n' "${CURL_BODY}" > "$out"; }
+    # The real path installs root-owned through sudo; here sudo is the identity
+    # stub, so `install -o root` would fail on ownership. Copy instead.
+    # shellcheck disable=SC2317
+    install() { cp -- "${@: -2:1}" "${@: -1}"; }
+    export -f curl install
+    CURL_BODY=$'AA-BB-CC   (hex)\t\tNew Corp\nAABBCC     (base 16)\t\tNew Corp' PATH="${TMP}/bin:${PATH}" run oui_update
+    [ "$status" -eq 0 ]
+    [ ! -e "${TMP}/updater.calls" ]
+    grep -q 'New Corp' "$OUI_FILE"
+    # A stub that is not an OUI file is refused and the database stays.
+    CURL_BODY='<html>moved</html>' run oui_update
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"does not look like an OUI database"* ]]
+    grep -q 'New Corp' "$OUI_FILE"
+}
+
 # ── host.sh: set_hostname ─────────────────────────────────────────────────────
 # hostnamectl is stubbed as a real executable on PATH rather than a shell
 # function: set_hostname reaches it through `sudo`, and while this suite's sudo
@@ -5165,6 +5223,91 @@ link set dev wlan9 address 02:AA:bb:cc:dd:ee" ]
     [ "$status" -eq 2 ]
     [ "$output" = SUDO-CALLED ]
     [ "$(grep -c . "${TMP}/ip.calls")" -eq 5 ]
+}
+
+@test "mac_valid: six colon-separated hex pairs in either case, nothing else" {
+    . "${LIB}/mac.sh"
+    mac_valid 02:aa:bb:cc:dd:ee
+    mac_valid 02:AA:BB:CC:DD:EE
+    mac_valid 00:00:00:00:00:00
+    local bad
+    for bad in "" "02:aa:bb:cc:dd" "02:aa:bb:cc:dd:ee:ff" "02-aa-bb-cc-dd-ee" "02aabbccddee" "0g:aa:bb:cc:dd:ee" "02:aa:bb:cc:dd:ee " " 02:aa:bb:cc:dd:ee" "02:aa:bb:cc:dd:ee; reboot" $'02:aa:bb:cc:dd:ee\n'; do
+        run mac_valid "$bad"
+        [ "$status" -eq 1 ] || { echo "accepted: '${bad}'" >&2; return 1; }
+        [ -z "$output" ]
+    done
+}
+
+@test "mac_is_unicast: a valid address with the group bit clear; group addresses and malformed ones are 1" {
+    . "${LIB}/mac.sh"
+    mac_is_unicast 02:aa:bb:cc:dd:ee
+    mac_is_unicast 00:11:22:33:44:55
+    mac_is_unicast fe:ff:ff:ff:ff:ff
+    mac_is_unicast 00:00:00:00:00:00
+    local bad
+    for bad in 01:00:5e:00:00:01 ff:ff:ff:ff:ff:ff 33:33:00:00:00:01 03:aa:bb:cc:dd:ee "02:aa:bb:cc:dd" ""; do
+        run mac_is_unicast "$bad"
+        [ "$status" -eq 1 ] || { echo "accepted: '${bad}'" >&2; return 1; }
+    done
+}
+
+@test "mac_random: local (default) sets the U/L bit and clears I/G; global clears both; 200 draws differ" {
+    . "${LIB}/mac.sh"
+    local i m first n=0
+    declare -A seen=()
+    for i in $(seq 200); do
+        m="$(mac_random)"
+        mac_valid "$m" || { echo "not a MAC: ${m}" >&2; return 1; }
+        [[ "$m" == "${m,,}" ]]
+        first=$(( 16#${m:0:2} ))
+        (( first & 0x02 )) || { echo "not local: ${m}" >&2; return 1; }
+        (( (first & 0x01) == 0 )) || { echo "group: ${m}" >&2; return 1; }
+        seen["$m"]=1
+    done
+    [ "${#seen[@]}" -gt 190 ]
+    for i in $(seq 100); do
+        m="$(mac_random global)"
+        first=$(( 16#${m:0:2} ))
+        (( (first & 0x03) == 0 )) || { echo "not global unicast: ${m}" >&2; return 1; }
+        n=$(( n + 1 ))
+    done
+    [ "$n" -eq 100 ]
+    [ "$(mac_random local | wc -l)" -eq 1 ]
+}
+
+@test "mac_random <oui>: keeps the prefix in any separator style, randomises the rest, clears a set group bit, refuses a bad prefix" {
+    . "${LIB}/mac.sh"
+    local m how
+    for how in 00:11:22 00-11-22 0011.22 001122 "00 11 22" 00:11:2A; do
+        m="$(mac_random "$how")"
+        [[ "$m" == 00:11:2[2a]:??:??:?? ]] || { echo "prefix lost for '${how}': ${m}" >&2; return 1; }
+        mac_is_unicast "$m"
+    done
+    [ "$(mac_random 00:11:22)" != "$(mac_random 00:11:22)" ]
+    # A prefix with the group bit set is made unicast; the rest of its bits stay.
+    m="$(mac_random 01:00:5e)"
+    [[ "$m" == 00:00:5e:* ]]
+    m="$(mac_random ff:ff:ff)"
+    [[ "$m" == fe:ff:ff:* ]]
+    local bad
+    for bad in 00:11 00:11:22:33 "00:11:2g" "" "local global" "02:aa:bb:cc:dd:ee"; do
+        run mac_random "$bad"
+        [ "$status" -eq 1 ] || { echo "accepted prefix: '${bad}'" >&2; return 1; }
+        [ -z "$output" ]
+    done
+}
+
+@test "mac_set and mac_set_ns: refuse a group (multicast) address with status 1 before touching the link" {
+    _mac_env
+    run mac_set wlan9 01:00:5e:00:00:01
+    [ "$status" -eq 1 ]
+    [ ! -e "${TMP}/ip.calls" ]
+    run mac_set_ns ns1 wlan9 ff:ff:ff:ff:ff:ff
+    [ "$status" -eq 1 ]
+    [ ! -e "${TMP}/ip.calls" ]
+    # The unicast neighbour of each is still set.
+    mac_set wlan9 00:00:5e:00:00:01
+    [ "$(mac_get wlan9)" = "00:00:5e:00:00:01" ]
 }
 
 # ── log.sh: the umask pin ─────────────────────────────────────────────────────

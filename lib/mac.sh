@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# mac.sh — read and set an interface's MAC address.
+# mac.sh — validate, generate, read and set an interface's MAC address.
 # Part of the bash-includes library. Source this file; do not execute it.
 #
 # Only the mechanism. Where the original address is kept so it can be put back
 # is the caller's: a tool that changes it for one run holds it in a variable, a
-# tool that changes it until told otherwise writes it to a state file.
+# tool that changes it until told otherwise writes it to a state file. Which
+# flavour of random address a tool wants (locally administered, a random
+# vendor prefix, a named vendor's prefix) is the caller's choice too; the
+# drawing is here so that every tool draws the same way.
 #
 # Depends on: nothing (uses ip directly; through sudo unless already root).
 
@@ -35,6 +38,68 @@ _mac_root() {
     fi
 }
 
+# ── mac_valid <mac> ───────────────────────────────────────────────────────────
+# 0 when <mac> is six colon-separated hex pairs in either case, 1 otherwise.
+# Syntax only: nothing is said about the address being usable (see
+# mac_is_unicast). No output, no logging, so a caller words its own refusal.
+mac_valid() {
+    local LC_ALL=C
+    [[ "${1:-}" =~ ^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$ ]]
+}
+
+# ── mac_is_unicast <mac> ──────────────────────────────────────────────────────
+# 0 when <mac> is valid (mac_valid) and its individual/group bit (bit 0 of
+# the first octet) is clear, 1 otherwise. A group address is never an
+# interface's own address: the kernel refuses to assign one ("Cannot assign
+# requested address"), and no adapter reports one as its permanent address,
+# so a list that keys adapters by MAC can refuse it up front. The all-zero
+# address passes here: it is unicast, and whether a caller accepts it depends
+# on what the caller does with it.
+mac_is_unicast() {
+    local mac="${1:-}"
+    mac_valid "$mac" || return 1
+    (( (16#${mac:0:2} & 1) == 0 ))
+}
+
+# ── mac_random [local|global|<oui>] ───────────────────────────────────────────
+# Print a random unicast MAC address, lower case, colon separated:
+#   local  (default)  locally administered: bit 1 of the first octet set, so
+#                     the address claims no vendor's prefix. The usual choice
+#                     for privacy.
+#   global            universally administered: bits 0 and 1 clear, so the
+#                     first three octets look like a vendor prefix, drawn at
+#                     random and so almost always one nobody registered.
+#   <oui>             that vendor prefix, given as six hex digits with any of
+#                     the usual separators or none (as oui.sh's functions
+#                     return it), followed by three random octets. The
+#                     prefix's own bits are kept, bit 0 excepted: a registry
+#                     prefix is unicast already, and one that is not would
+#                     yield an address no interface can carry.
+# Six octets come from /dev/urandom through od, never from $RANDOM. Returns 1
+# and prints nothing when the argument is none of the three or the draw
+# fails; nothing is logged.
+mac_random() {
+    local how="${1-local}" h first oui
+    local LC_ALL=C
+    # An argument that is given but empty is refused rather than read as the
+    # default: it is usually a vendor lookup that returned nothing.
+    [[ -n "$how" ]] || return 1
+    h="$(od -An -N6 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    [[ "$h" =~ ^[0-9a-f]{12}$ ]] || return 1
+    case "$how" in
+        local)  first=$(( (16#${h:0:2} | 0x02) & 0xfe )) ;;
+        global) first=$((  16#${h:0:2} & 0xfc )) ;;
+        *)
+            oui="${how//[:.\- ]/}"
+            oui="${oui,,}"
+            [[ "$oui" =~ ^[0-9a-f]{6}$ ]] || return 1
+            first=$(( 16#${oui:0:2} & 0xfe ))
+            h="${oui}${h:6}"
+            ;;
+    esac
+    printf '%02x:%s:%s:%s:%s:%s\n' "$first" "${h:2:2}" "${h:4:2}" "${h:6:2}" "${h:8:2}" "${h:10:2}"
+}
+
 # ── mac_get <iface> ───────────────────────────────────────────────────────────
 # Print the interface's current address, lower case, or fail and print nothing.
 mac_get() {
@@ -56,13 +121,14 @@ mac_get() {
 #
 # Status, with nothing logged, so the caller words the failure:
 #   0  the interface now has <mac>
-#   1  <mac> is not six colon-separated hex octets
+#   1  <mac> is not six colon-separated hex octets, or is a group (multicast)
+#      address, which no interface can be given (mac_is_unicast)
 #   2  the link could not be brought down
 #   3  the kernel rejected the address
 #   4  it was accepted but the interface reports a different address
 mac_set() {
     local iface="${1:-}" mac="${2:-}" now
-    [[ "$mac" =~ ^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$ ]] || return 1
+    mac_is_unicast "$mac" || return 1
     _mac_root ip link set dev "$iface" down || return 2
     _mac_root ip link set dev "$iface" address "$mac" || return 3
     now="$(mac_get "$iface")" || return 4
@@ -87,7 +153,7 @@ mac_set() {
 #      '/' would reach another path and '..' the directory above.
 mac_set_ns() {
     local netns="${1:-}" iface="${2:-}" mac="${3:-}" now
-    [[ "$mac" =~ ^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$ ]] || return 1
+    mac_is_unicast "$mac" || return 1
     [[ "$netns" =~ ^[A-Za-z0-9._-]+$ && "$netns" != . && "$netns" != .. && "$netns" != -* ]] || return 5
     _mac_root ip -n "$netns" link set dev "$iface" down || return 2
     _mac_root ip -n "$netns" link set dev "$iface" address "$mac" || return 3

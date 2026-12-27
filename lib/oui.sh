@@ -16,6 +16,9 @@ _LIB_OUI_SOURCED=1
 
 OUI_FILE="${OUI_FILE:-/var/lib/ieee-data/oui.txt}"
 OUI_URL="${OUI_URL:-https://standards-oui.ieee.org/oui/oui.txt}"
+# The directory the ieee-data package owns and update-ieee-data(8) writes. A
+# variable so tests can point it at a temp tree.
+_OUI_PKG_DIR="${_OUI_PKG_DIR:-/var/lib/ieee-data}"
 
 # ── oui_normalize <mac-or-oui> ────────────────────────────────────────────────
 # Strip separators, uppercase, and return the leading 6 hex digits.
@@ -94,10 +97,35 @@ oui_random_for_vendor() {
 }
 
 # ── oui_update ────────────────────────────────────────────────────────────────
-# Refresh the database from IEEE. Downloads to a temp file first so a failed or
-# truncated transfer never replaces a working database.
+# Refresh the database from IEEE.
+#
+# Debian's ieee-data package, which owns the default OUI_FILE, ships its own
+# updater, update-ieee-data(8): it fetches every IEEE list (oui, mam, oui36,
+# iab; .txt and .csv) into /var/lib/ieee-data and skips a copy newer than
+# five days unless forced. When that tool is present and OUI_FILE is the
+# package's file, it is the updater: a second download path over a
+# package-owned directory would leave the other seven files stale and
+# replace the package's symlink with a file. It runs forced, since a caller
+# asking to update means it, and the change is journalled here. The
+# built-in download is kept for a host without the package, or an OUI_FILE
+# elsewhere: it downloads to a temp file first so a failed or truncated
+# transfer never replaces a working database.
 oui_update() {
-    local dir tmp
+    local dir tmp updater
+
+    updater="$(command -v update-ieee-data 2>/dev/null || true)"
+    [[ -n "$updater" || ! -x /usr/sbin/update-ieee-data ]] || updater=/usr/sbin/update-ieee-data
+    if [[ -n "$updater" && "$OUI_FILE" == "${_OUI_PKG_DIR}"/* ]]; then
+        log_info "Refreshing the IEEE lists with ${updater} (the ieee-data package's updater)"
+        sudo "$updater" -f -q || { log_error "${updater} failed; the lists under /var/lib/ieee-data are as they were"; return 1; }
+        oui_db_present || { log_error "${OUI_FILE} is not readable after the update"; return 1; }
+        if declare -f journal_record >/dev/null 2>&1; then
+            journal_record modify "$OUI_FILE" "refreshed IEEE OUI database" "source=update-ieee-data"
+        fi
+        log_success "OUI database updated: ${OUI_FILE} ($(wc -l < "$OUI_FILE") lines)"
+        return 0
+    fi
+
     dir="$(dirname -- "$OUI_FILE")"
 
     [[ -d "$dir" ]] || sudo mkdir -p -- "$dir" || { log_error "Cannot create ${dir}"; return 1; }

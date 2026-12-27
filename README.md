@@ -30,8 +30,8 @@ lib/host.sh           hostname validation and setting
 lib/prompt.sh         a yes/no question with an explicit default, answered at the terminal or by the unattended run's flag; 2 when there is no terminal
 lib/command.sh        the commands a script needs: the path a bare-name call runs, or with --sbin the one sudo's secure_path resolves; every missing one named at once
 lib/net.sh            address, mask and range arithmetic
-lib/oui.sh            MAC vendor lookup
-lib/mac.sh            read an interface's MAC address; set it and read it back, in this or another network namespace
+lib/oui.sh            MAC vendor lookup and the IEEE database refresh (the ieee-data package's updater where it exists)
+lib/mac.sh            validate a MAC and its unicast bit, draw a random one (local, global or a given vendor prefix), read an interface's address, set it and read it back, in this or another network namespace
 lib/netdev.sh         an interface's existence, IFF_UP state and wireless phy; the modes a phy supports
 lib/nft.sh            jq programs over nft's JSON listings: chain policy, other forward users, filter family, jump handles
 lib/nftchain.sh       a root-run hook's own chains: fresh at start, jumps by handle and deleted at stop, the forward policy; status tokens, no logging
@@ -456,6 +456,38 @@ refused with a warning that names the component in the way, and nothing is
 created. An existing file at the path is reused only if it is a regular file
 owned by the invoking user; a link or anything else there is never written
 through.
+
+## Changes in v1.19.0
+
+One module grows, one function changes its path. A consumer that draws random
+MAC addresses or validates them can drop its own copy; a consumer that calls
+`mac_set` with an address it did not validate gets status 1 for a group
+address where it got 3 from the kernel before.
+
+- **`mac.sh`: `mac_valid`, `mac_is_unicast`, `mac_random`** (new). Three bash
+  tools and one Python tool each drew a locally-administered address with the
+  same bit arithmetic, two of them in identical code, and five places checked
+  the colon-hex form; the strict checks (not a group address) lived in two of
+  them only. `mac_random [local|global|<oui>]` is the one generator: `local`
+  (default) sets the U/L bit, `global` clears it so the first three octets
+  read as a vendor prefix, `<oui>` keeps a given prefix (any separator style,
+  as `oui.sh` returns it) over three random octets, and in every case the I/G
+  bit is clear. Six octets from `/dev/urandom` through `od`; status 1 and no
+  output for a bad argument. `mac_valid` is syntax only; `mac_is_unicast` adds
+  the I/G check. Neither logs, so the caller words its refusal.
+- **`mac.sh`: `mac_set` and `mac_set_ns` refuse a group (multicast) address
+  with status 1**, before the link is touched. The kernel refused it anyway
+  ("Cannot assign requested address"), but only after the link had been taken
+  down, and the caller saw status 3 as if a valid address had been rejected.
+- **`oui.sh`: `oui_update` defers to `update-ieee-data`** when that tool is
+  installed and `OUI_FILE` is under the `ieee-data` package's directory
+  (`/var/lib/ieee-data`, the default). It runs it forced and quiet through
+  sudo, checks the file is readable afterwards and journals the change. The
+  package's updater fetches all eight IEEE lists; the library's own download
+  path fetched `oui.txt` alone and installed a regular file over the package's
+  symlink, leaving the other seven stale. The download path is kept for a
+  host without the package or an `OUI_FILE` elsewhere, unchanged.
+  `_OUI_PKG_DIR` is the test seam for the package directory.
 
 ## Changes in v1.18.0
 
@@ -1097,12 +1129,18 @@ only when the stop itself failed. Which paths, what to check first and any
 firewall cleanup stay with the caller. Snapshots hold whatever was copied,
 private keys included, and are never pruned.
 
-`mac.sh`: `mac_get <iface>` prints the current address; `mac_set <iface>
-<mac>` takes the link down, sets the address and reads it back, returning a
-distinct status for a malformed address (1), a link that would not go down
-(2), an address the kernel rejected (3) and one it accepted but the interface
-does not report (4). The link is left down, and where the original address is
-kept is the caller's business.
+`mac.sh`: `mac_valid <mac>` is 0 for six colon-separated hex pairs;
+`mac_is_unicast <mac>` is 0 when it is also not a group address (bit 0 of the
+first octet clear), which is what an interface can be given. `mac_random
+[local|global|<oui>]` prints a random unicast address: locally administered
+(the default; claims no vendor), universally administered (a random prefix),
+or a given vendor prefix in any separator style with three random octets,
+from `/dev/urandom`. `mac_get <iface>` prints the current address; `mac_set
+<iface> <mac>` takes the link down, sets the address and reads it back,
+returning a distinct status for a malformed or group address (1), a link that
+would not go down (2), an address the kernel rejected (3) and one it accepted
+but the interface does not report (4). The link is left down, and where the
+original address is kept is the caller's business.
 
 ## Changes in v1.7.1
 
