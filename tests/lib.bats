@@ -5320,3 +5320,72 @@ link set dev wlan9 address 02:AA:bb:cc:dd:ee" ]
     [ "$output" = 0022 ]
     [ "$(stat -c '%a' "${TMP}/made-under-the-pin")" = 644 ]
 }
+
+# ── gpsd.sh ──────────────────────────────────────────────────────────────────
+# The defaults file is a fixture under $TMP; dpkg, systemctl and pgrep are
+# functions in the child shell.
+
+_gpsd_defaults() { printf '%s\n' "$@" > "${TMP}/gpsd.defaults"; }
+_gpsd() { bash --noprofile --norc -c ". '$LIB/gpsd.sh'; GPSD_DEFAULTS='${TMP}/gpsd.defaults'; $1"; }
+
+@test "gpsd_default_get: last assignment wins, quotes and a trailing comment stripped, nothing expanded; absent key or file is 1" {
+    _gpsd_defaults '# comment' 'START_DAEMON="true"' "DEVICES='/dev/ttyUSB0 /dev/pps0'" 'DEVICES="/dev/ttyACM0" # the real one' \
+                   'GPSD_OPTIONS=-n   # bare' 'export USBAUTO="true"' 'WEIRD="a $HOME b"'
+    run _gpsd 'gpsd_default_get DEVICES; gpsd_default_get GPSD_OPTIONS; gpsd_default_get USBAUTO; gpsd_default_get WEIRD; gpsd_default_get START_DAEMON'
+    [ "$status" -eq 0 ]
+    [ "$output" = $'/dev/ttyACM0\n-n\ntrue\na $HOME b\ntrue' ]
+    run _gpsd 'gpsd_default_get NOPE'
+    [ "$status" -eq 1 ]; [ -z "$output" ]
+    run _gpsd 'gpsd_default_get'
+    [ "$status" -eq 1 ]
+    run bash --noprofile --norc -c ". '$LIB/gpsd.sh'; GPSD_DEFAULTS='${TMP}/absent'; gpsd_default_get DEVICES"
+    [ "$status" -eq 1 ]; [ -z "$output" ]
+}
+
+@test "gpsd_device and gpsd_device_name: the first device and its basename; empty or missing DEVICES is 1" {
+    _gpsd_defaults 'DEVICES="/dev/serial/by-id/usb-Prolific_PL2303-if00-port0 /dev/pps0"'
+    run _gpsd 'gpsd_device; gpsd_device_name'
+    [ "$status" -eq 0 ]
+    [ "$output" = $'/dev/serial/by-id/usb-Prolific_PL2303-if00-port0\nusb-Prolific_PL2303-if00-port0' ]
+    _gpsd_defaults 'DEVICES=""'
+    run _gpsd 'gpsd_device'
+    [ "$status" -eq 1 ]; [ -z "$output" ]
+    _gpsd_defaults 'GPSD_OPTIONS="-n"'
+    run _gpsd 'gpsd_device_name'
+    [ "$status" -eq 1 ]
+}
+
+@test "gpsd_option_present: either spelling, inside a bundle, never an option's argument; absent GPSD_OPTIONS is 1" {
+    _gpsd_defaults 'GPSD_OPTIONS="-nG -s 4800 --framing 8N1 --passive -D 2"'
+    local yes no o
+    for o in -n --nowait -G --listenany -s --speed -f --framing -p --passive -D --debug; do
+        run _gpsd "gpsd_option_present $o"
+        [ "$status" -eq 0 ] || { echo "expected present: $o"; false; }
+    done
+    for o in -b --readonly -r --badtime -N -4 --nope; do
+        run _gpsd "gpsd_option_present $o"
+        [ "$status" -eq 1 ] || { echo "expected absent: $o"; false; }
+    done
+    # The argument words 4800, 8N1 and 2 are not options even when they look
+    # like one would: -s -b would mean speed "-b", not readonly.
+    _gpsd_defaults 'GPSD_OPTIONS="-s -b -n"'
+    run _gpsd 'gpsd_option_present -b'
+    [ "$status" -eq 1 ]
+    run _gpsd 'gpsd_option_present -n'
+    [ "$status" -eq 0 ]
+    _gpsd_defaults 'DEVICES="/dev/ttyUSB0"'
+    run _gpsd 'gpsd_option_present -n'
+    [ "$status" -eq 1 ]
+    run _gpsd 'gpsd_option_present'
+    [ "$status" -eq 1 ]
+}
+
+@test "gpsd_installed and gpsd_active: dpkg ii; the socket, the service or a process counts as active" {
+    run _gpsd 'dpkg() { echo "ii  gpsd  3.27.5"; }; gpsd_installed && echo in; dpkg() { echo "rc  gpsd"; }; gpsd_installed || echo out'
+    [ "$output" = $'in\nout' ]
+    run _gpsd 'systemctl() { [[ "$3" == gpsd.socket ]]; }; pgrep() { return 1; }; gpsd_active && echo a1;
+               systemctl() { [[ "$3" == gpsd.service ]]; }; gpsd_active && echo a2;
+               systemctl() { return 3; }; pgrep() { return 0; }; gpsd_active && echo a3;
+               pgrep() { return 1; }; gpsd_active || echo down'
+    [ "$output" = $'a1\na2\na3\ndown' ]
+}

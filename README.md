@@ -37,6 +37,7 @@ lib/nft.sh            jq programs over nft's JSON listings: chain policy, other 
 lib/nftchain.sh       a root-run hook's own chains: fresh at start, jumps by handle and deleted at stop, the forward policy; status tokens, no logging
 lib/sshd.sh           the SSH ports and endpoints sshd is configured for (sshd -T), ssh.socket listens on, and sshd actually holds (ss); an endpoint's nft address match; whether the session keeps a rule, and whether it came through a local forwarder
 lib/git.sh            git identity, GitHub ssh stanza, pinned host key
+lib/gpsd.sh           what /etc/default/gpsd says (a key, the device and its basename, whether an option is present in either spelling) and whether gpsd is installed and running
 bin/provision-report  read and verify the change journal
 bin/bld               resolve # include: directives into a self-contained script
 bin/manifest          a repository's manifest.toml as JSON, and the generic checks on it (test-time only; python3 3.11+)
@@ -490,6 +491,19 @@ refused with a warning that names the component in the way, and nothing is
 created. An existing file at the path is reused only if it is a regular file
 owned by the invoking user; a link or anything else there is never written
 through.
+
+## Changes in v1.21.0
+
+One new module.
+
+- **`gpsd.sh`** (new): `gpsd_default_get`, `gpsd_device`,
+  `gpsd_device_name`, `gpsd_options`, `gpsd_option_present`,
+  `gpsd_installed`, `gpsd_active`. sys-bld writes `/etc/default/gpsd` and
+  gps-time-sync and gps-hold's deploy script each read it with their own
+  grep; this is the one parser, and the one that knows which short options
+  take an argument so that `-s -b` is a speed of "-b", not read-only mode.
+  Mechanism only: whether `-n` missing is an error or a warning is the
+  caller's.
 
 ## Changes in v1.20.0
 
@@ -1180,6 +1194,18 @@ clears a failed state and disables it, journalling each step; it returns 1
 only when the stop itself failed. Which paths, what to check first and any
 firewall cleanup stay with the caller. Snapshots hold whatever was copied,
 private keys included, and are never pruned.
+
+`gpsd.sh`: the one parser for `/etc/default/gpsd`, the file Debian's unit
+loads as `EnvironmentFile` and three fleet scripts read. `gpsd_default_get
+<key>` prints a key's value (last assignment wins, quotes and a trailing
+comment removed, nothing expanded; 1 when the file or the key is absent);
+`gpsd_device` and `gpsd_device_name` the first `DEVICES` entry and its
+basename, which is what gpsd puts in `/run/chrony.clk.<name>.sock`;
+`gpsd_options` the raw `GPSD_OPTIONS`; `gpsd_option_present <opt>` is 0 when
+the options carry `<opt>` in either spelling (`-n` finds `--nowait` and the
+`-n` in `-nG`) and never mistakes an option's argument for an option;
+`gpsd_installed` and `gpsd_active` (socket, service or process: the packaged
+unit is socket-activated). `GPSD_DEFAULTS` names the file.
 
 `mac.sh`: `mac_valid <mac>` is 0 for six colon-separated hex pairs;
 `mac_is_unicast <mac>` is 0 when it is also not a group address (bit 0 of the
