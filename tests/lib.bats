@@ -2125,7 +2125,7 @@ STUB
     [ ! -e "${APT_SOURCES_DIR}/fixture.sources" ]
 
     # The key cannot be fetched.
-    WGET_SERVES=no-such-fixture
+    WGET_SERVES="no-such-fixture"
     run _try --fingerprint "$FPR_A"
     [[ "$output" == *"Failed to fetch the signing key"* ]]
     [[ "$output" == *"status 2"* ]]
