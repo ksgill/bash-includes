@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# manifest — read, convert and check a repository's manifest.toml.
+#
+# A manifest is the machine-readable half of a repository's spec: the flags,
+# exit codes, written paths, units, dependencies, platform facts, findings,
+# decisions and hardware checks, each enforced entry naming the commit that
+# introduced it and the test that holds it. The prose half (why) is the
+# docs/specs file the manifest's [repo] table points at. `manifest schema`
+# prints the schema as a commented TOML template.
+#
+#     manifest json   <manifest.toml>          TOML as JSON on stdout, for jq
+#     manifest check  <manifest.toml> [--no-git]
+#                                              the generic checks; 0 when clean
+#     manifest schema                          the v1 template on stdout
+#
+# Python 3.11+ (tomllib) runs the work; it is a test-time tool only, never
+# part of a build or of a built script. `python3 -I` keeps the invoking
+# directory and the environment out of the interpreter's module path, so a
+# planted module in a checkout cannot be imported. The program is the heredoc
+# below, so this file stays one shell script for the selector that shellchecks
+# every shebang-bash file in the library.
+
+usage() {
+    sed -n '/^# manifest — /,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+case "${1:-}" in
+    -h|--help|'') usage; [[ -n "${1:-}" ]]; exit $? ;;
+    json|check|schema) ;;
+    *) usage >&2; printf 'manifest: unknown command: %s\n' "$1" >&2; exit 2 ;;
+esac
+
+command -v python3 >/dev/null 2>&1 \
+    || { printf 'manifest: python3 is required (3.11 or later, for tomllib)\n' >&2; exit 2; }
+
+exec python3 -I - "$@" <<'PY'
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    sys.stderr.write("manifest: python3 3.11 or later is required (tomllib)\n")
+    sys.exit(2)
+
+SCHEMA_VERSION = 1
+
+# Table name -> (required keys, enforced). Enforced tables also need `since`
+# (a commit in the repository) and `test` (a test name under tests/).
+TABLES = {
+    "flags":      (("name", "help"), True),
+    "exit_codes": (("code", "meaning"), True),
+    "writes":     (("path", "mode", "owner", "backup"), True),
+    "units":      (("name", "action"), True),
+    "findings":   (("id", "status", "resolved_in"), False),   # test optional: a pin bump has none
+    "deps":       (("package", "version", "host", "date"), False),
+    "platform":   (("fact", "host", "date", "source"), False),
+    "decisions":  (("id", "date", "by", "text"), False),
+    "hardware":   (("item", "host", "last_run"), False),
+}
+REPO_KEYS = ("name", "command", "spec")
+DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+TEMPLATE = '''# manifest.toml — the machine-readable half of this repository's spec.
+# Maintained in the same commit as the change it records; `manifest check`
+# (bash-includes bin/manifest) fails CI when an entry has no commit, names a
+# test that does not exist, or a table or key is misspelt. The prose half is
+# the file [repo].spec points at. Dates are YYYY-MM-DD.
+schema = 1
+
+[repo]
+name = "example-tool"            # repository name
+command = "example"              # the installed command
+spec = "docs/specs/example.md"   # the prose spec: purpose, model, decisions
+
+# One table per flag or subcommand the user can type. `since` is the commit
+# that introduced it, `test` the @test (bats) or def test_ (pytest) that
+# holds it. Both are checked.
+[[flags]]
+name = "--help"
+help = "usage on stdout, exit 0"
+since = "0123abc"
+test = "--help prints usage on stdout and exits 0"
+
+[[exit_codes]]
+code = 0
+meaning = "done"
+since = "0123abc"
+test = "--help prints usage on stdout and exits 0"
+
+# Every path the tool writes: mode, owner, and whether it is backed up first.
+[[writes]]
+path = "/var/lib/provision/changes.jsonl"
+mode = "0644"
+owner = "root"
+backup = "no"                    # no | .orig/.bak | <how>
+since = "0123abc"
+test = "a change is journalled"
+
+# systemd units the tool enables, disables, masks, restarts or writes.
+[[units]]
+name = "example.service"
+action = "restart"               # enable | disable | mask | restart | write
+since = "0123abc"
+test = "the service is restarted after a change"
+
+# Findings from the fleet audits, with the test that keeps each one fixed
+# (optional: a pin bump or a doc fix has none).
+[[findings]]
+id = "FA-example-001"
+status = "resolved"              # resolved | accepted | open
+resolved_in = "0123abc"          # commit, or "" while open
+test = "a change is journalled"
+
+# Packages and versions a fact was verified against, and where.
+[[deps]]
+package = "iproute2"
+version = "6.14.0-1ubuntu1"
+host = "build-vm"
+date = "2026-01-01"
+
+# Facts about the platform the code relies on, with their provenance.
+[[platform]]
+fact = "ip link set ... address is refused while the link is up"
+host = "pi-4b"
+date = "2026-01-01"
+source = "measured"              # measured | man page | upstream doc | commit
+
+# Decisions that a rebuild must not reverse without the owner.
+[[decisions]]
+id = "D-001"
+date = "2026-01-01"
+by = "ksgill"
+text = "The state record lives in /run so a reboot clears it."
+
+# Checks that need real hardware or a host; not automated.
+[[hardware]]
+item = "rename an interface and restore it"
+host = "build-vm"
+last_run = "2026-01-01"           # a date, or "never"
+'''
+
+
+def load(path: Path) -> dict:
+    with path.open("rb") as fh:
+        return tomllib.load(fh)
+
+
+def cmd_json(path: Path) -> int:
+    json.dump(load(path), sys.stdout, indent=2, sort_keys=False)
+    sys.stdout.write("\n")
+    return 0
+
+
+def tests_in(repo: Path) -> set[str]:
+    names: set[str] = set()
+    tests = repo / "tests"
+    if not tests.is_dir():
+        return names
+    for f in tests.rglob("*.bats"):
+        for line in f.read_text(errors="replace").splitlines():
+            m = re.match(r'^\s*@test\s+"((?:[^"\\]|\\.)*)"', line)
+            if m:
+                names.add(m.group(1).replace('\\"', '"'))
+            else:
+                m = re.match(r"^\s*@test\s+'([^']*)'", line)
+                if m:
+                    names.add(m.group(1))
+    for f in tests.rglob("*.py"):
+        for m in re.finditer(r"^\s*(?:async\s+)?def\s+(test_\w+)\s*\(", f.read_text(errors="replace"), re.M):
+            names.add(m.group(1))
+    return names
+
+
+def commit_exists(repo: Path, sha: str) -> bool:
+    r = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{sha}^{{commit}}"],
+                       capture_output=True)
+    return r.returncode == 0
+
+
+def cmd_check(path: Path, use_git: bool) -> int:
+    problems: list[str] = []
+    repo = path.resolve().parent
+    where = path.name
+
+    try:
+        m = load(path)
+    except tomllib.TOMLDecodeError as e:
+        print(f"{where}: does not parse: {e}")
+        return 1
+
+    if m.get("schema") != SCHEMA_VERSION:
+        problems.append(f"schema = {m.get('schema')!r}; this checker knows schema = {SCHEMA_VERSION}")
+
+    for key in m:
+        if key not in TABLES and key not in ("schema", "repo"):
+            problems.append(f"unknown table or key [{key}]")
+
+    repo_t = m.get("repo")
+    if not isinstance(repo_t, dict):
+        problems.append("[repo] is missing")
+    else:
+        for k in REPO_KEYS:
+            if not repo_t.get(k):
+                problems.append(f"[repo].{k} is missing or empty")
+        spec = repo_t.get("spec")
+        if spec and not (repo / spec).is_file():
+            problems.append(f"[repo].spec names {spec}, which does not exist")
+
+    known_tests = tests_in(repo)
+    used_tests: set[str] = set()
+    ids: dict[str, str] = {}
+    entries = 0
+
+    for table, (required, enforced) in TABLES.items():
+        rows = m.get(table, [])
+        if not isinstance(rows, list):
+            problems.append(f"[{table}] must be an array of tables ([[{table}]])")
+            continue
+        for i, row in enumerate(rows, 1):
+            entries += 1
+            tag = f"[[{table}]] #{i}"
+            if not isinstance(row, dict):
+                problems.append(f"{tag}: not a table")
+                continue
+            label = None
+            for k in ("name", "id", "path", "code", "package", "item", "fact"):
+                if row.get(k) not in (None, ""):
+                    label = row[k]
+                    break
+            if label is not None:
+                tag = f"[[{table}]] {label}"
+            for k in required:
+                if k not in row or row[k] == "" and k not in ("resolved_in",):
+                    problems.append(f"{tag}: {k} is missing or empty")
+            for k in row:
+                allowed = set(required) | ({"since", "test"} if enforced else set()) | {"note"}
+                if table == "findings":
+                    allowed |= {"test"}
+                if k not in allowed:
+                    problems.append(f"{tag}: unknown key {k}")
+            for k in ("date", "last_run"):
+                if k in row and isinstance(row[k], str) and not DATE.match(row[k]) \
+                        and not (k == "last_run" and row[k] == "never"):
+                    problems.append(f"{tag}: {k} is not YYYY-MM-DD: {row[k]!r}")
+            if "id" in row:
+                if row["id"] in ids:
+                    problems.append(f"{tag}: id repeats {ids[row['id']]}")
+                else:
+                    ids[row["id"]] = tag
+            if table == "flags" and isinstance(row.get("name"), str) and not row["name"]:
+                problems.append(f"{tag}: name is empty")
+            if table == "findings" and row.get("status") not in ("resolved", "accepted", "open"):
+                problems.append(f"{tag}: status must be resolved, accepted or open")
+
+            commits = []
+            if enforced:
+                if not row.get("since"):
+                    problems.append(f"{tag}: since (introducing commit) is missing")
+                else:
+                    commits.append(("since", row["since"]))
+                if not row.get("test"):
+                    problems.append(f"{tag}: test is missing")
+            if table == "findings" and row.get("status") != "open" and row.get("resolved_in"):
+                commits.append(("resolved_in", row["resolved_in"]))
+            if use_git:
+                for k, sha in commits:
+                    if not isinstance(sha, str) or not commit_exists(repo, sha):
+                        problems.append(f"{tag}: {k} = {sha!r} is not a commit in this repository")
+            t = row.get("test")
+            if t:
+                used_tests.add(t)
+                if t not in known_tests:
+                    problems.append(f"{tag}: test {t!r} not found under tests/")
+
+    for p in problems:
+        print(f"{where}: {p}")
+    orphans = sorted(known_tests - used_tests)
+    if problems:
+        print(f"{where}: {len(problems)} problem(s)")
+        return 1
+    print(f"{where}: ok ({entries} entries, {len(used_tests)} tests referenced, {len(orphans)} tests not referenced)")
+    for t in orphans:
+        print(f"  unreferenced test: {t}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        return 2
+    cmd, args = argv[0], argv[1:]
+    if cmd == "schema":
+        sys.stdout.write(TEMPLATE)
+        return 0
+    use_git = True
+    if "--no-git" in args:
+        use_git = False
+        args = [a for a in args if a != "--no-git"]
+    if len(args) != 1:
+        sys.stderr.write(f"manifest {cmd}: one manifest path is required\n")
+        return 2
+    path = Path(args[0])
+    if not path.is_file():
+        sys.stderr.write(f"manifest: {path}: no such file\n")
+        return 2
+    if cmd == "json":
+        return cmd_json(path)
+    return cmd_check(path, use_git)
+
+
+sys.exit(main(sys.argv[1:]))
+PY

@@ -39,6 +39,7 @@ lib/sshd.sh           the SSH ports and endpoints sshd is configured for (sshd -
 lib/git.sh            git identity, GitHub ssh stanza, pinned host key
 bin/provision-report  read and verify the change journal
 bin/bld               resolve # include: directives into a self-contained script
+bin/manifest          a repository's manifest.toml as JSON, and the generic checks on it (test-time only; python3 3.11+)
 ```
 
 ## Conventions
@@ -418,6 +419,39 @@ exists (`[present]`, `[missing]`, `[unknown]`): presence only, without
 changing the record's own status, with missing backups counted separately in
 the summary line.
 
+## Manifests
+
+A consumer may carry a `manifest.toml` at its root: the machine-readable half
+of its spec, beside the prose half it points at (`[repo].spec`, a file under
+`docs/specs/`). It lists what a rebuild must keep and a reader can check
+without opening the code: flags, exit codes, written paths (mode, owner,
+backup), systemd units touched, dependencies with the version each fact was
+verified against, platform facts with their provenance, audit findings with
+the test that keeps each fixed, decisions with their dates, and the checks
+that need hardware. Every enforced entry (flags, exit codes, writes, units)
+names `since`, the commit that introduced it, and `test`, the `@test` or
+`def test_` that holds it; findings name their test too.
+
+```bash
+bin/manifest schema  > manifest.toml      # a commented template to start from
+bin/manifest check     manifest.toml      # parses; commits exist; tests exist; ids unique; dates are dates
+bin/manifest json      manifest.toml | jq '.writes[].path'
+```
+
+`check` ends with the tests under `tests/` that no entry names, as
+information: in a rebuild those are the tests to judge by hand, behaviour or
+implementation. The repository's own suite holds the checks only it can make
+(every flag in `--help`, every write path in the README table), reading the
+manifest through `json` and jq. The shared CI runs `check` for any repository
+that has the file and skips the job with a notice otherwise; it fetches the
+whole history because `since` commits are looked up.
+
+The tool is Python 3.11 or later behind a bash front, run with `-I` so the
+checkout's directory is not on the import path; it is a test-time tool and
+never part of a build or a built script. The manifest is written by whoever
+makes the change, in the same commit, and read by people and tests; the format
+is TOML for the comments and the one-block-per-entry diffs.
+
 ## Run transcripts
 
 ```bash
@@ -456,6 +490,24 @@ refused with a warning that names the component in the way, and nothing is
 created. An existing file at the path is reused only if it is a regular file
 owned by the invoking user; a link or anything else there is never written
 through.
+
+## Changes in v1.20.0
+
+A new tool, no library change.
+
+- **`bin/manifest`** (new): `schema`, `check` and `json` for a consumer's
+  `manifest.toml`, the machine-readable half of its spec (see Manifests). The
+  checks are the generic ones: the file parses and carries `schema = 1`, no
+  unknown table or key, `[repo]` complete and its spec file present, every
+  enforced entry with an introducing commit that exists and a test that exists
+  under `tests/` (bats `@test` names, pytest `def test_` names), unique ids,
+  `YYYY-MM-DD` dates, findings with a known status. It ends by listing the
+  tests no entry names. Python 3.11+ (`tomllib`) behind a bash front, `-I`
+  so nothing is imported from the checkout; exit 1 on problems, 2 on misuse.
+- **Shared CI: `manifest` job.** Runs `check` for any consumer with a
+  `manifest.toml` at its root, from bash-includes at the consumer's pinned
+  tag with the full history fetched; a notice and nothing else otherwise.
+  Consumers' `ci.yml` files do not change.
 
 ## Changes in v1.19.0
 

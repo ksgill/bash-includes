@@ -176,6 +176,36 @@ jobs:
           export BASH_INCLUDES_DIR="$PWD/.lib/lib"
           ${{ inputs.smoke }}
 
+  # A repository with a manifest.toml at its root (the machine-readable half
+  # of its spec, see bin/manifest) gets the generic checks: it parses, every
+  # enforced entry names a commit in the repository and a test under tests/,
+  # ids are unique, dates are dates. The repository's own tests hold the
+  # repo-specific checks (flags in --help, paths in the README). Full history
+  # is fetched because `since` commits are looked up. A repository without a
+  # manifest skips this job with a notice.
+  manifest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09   # v5.1.0
+        with:
+          fetch-depth: 0
+      - id: check
+        run: echo "have=$([[ -f manifest.toml ]] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+      - if: steps.check.outputs.have == 'no'
+        run: echo "::notice::No manifest.toml — nothing to check"
+      - if: steps.check.outputs.have == 'yes'
+        name: Check out bash-includes at the pinned tag
+        run: |
+          if [[ -f LIB_VERSION ]]; then
+            git clone --quiet --depth 1 --branch "$(cat LIB_VERSION)" \
+              https://github.com/ksgill/bash-includes.git .lib
+          else
+            ln -s . .lib   # bash-includes itself
+          fi
+      - if: steps.check.outputs.have == 'yes'
+        name: manifest check
+        run: .lib/bin/manifest check manifest.toml
+
   bats:
     runs-on: ubuntu-latest
     steps:
